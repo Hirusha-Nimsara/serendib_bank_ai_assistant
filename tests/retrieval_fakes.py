@@ -31,3 +31,17 @@ class FakeEmbedder:
             length = math.sqrt(sum(v * v for v in vector)) or 1.0
             vectors.append([v / length for v in vector])
         return vectors
+
+
+class FakeReranker:
+    """Scores a text by how many of the question's words it contains."""
+
+    model_name = "fake-word-overlap"
+
+    def __init__(self):
+        self.calls = 0
+
+    def score(self, query, texts):
+        self.calls += 1
+        question = set(tokenize(query))
+        return [float(len(question & set(tokenize(text)))) for text in texts]

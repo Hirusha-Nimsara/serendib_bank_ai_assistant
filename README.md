@@ -156,6 +156,7 @@ The charter is the short project proposal. Detailed implementation plans are kep
 - [Requirements Traceability](docs/REQUIREMENTS_TRACEABILITY.md) — R1–R9 mapped to implementation gaps and verification evidence.
 - [Agent Evidence Validation](docs/AGENT_EVIDENCE_VALIDATION.md) — deterministic claim/citation checks, correction and refusal behaviour.
 - [LangGraph Agent Workflow](docs/LANGGRAPH_AGENT_WORKFLOW.md) — current orchestration module and injected service contracts.
+- [Hybrid Retrieval](docs/HYBRID_RETRIEVAL.md) — BM25, dense search with Chroma, fusion, reranking, the chunk format and the `document_search` output.
 
 **Important:** these documents distinguish existing repository components from planned work. A design description is not evidence that the feature is implemented, integrated or secure. Update the traceability matrix only after implementation and reproducible tests.
 
