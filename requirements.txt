@@ -8,6 +8,9 @@ python-multipart
 langgraph>=0.2.0,<2.0.0
 langchain-groq>=0.2.0,<2.0.0
 
+# Hybrid retrieval (keyword search)
+rank_bm25
+
 # Configuration and data validation
 python-dotenv
 pydantic
