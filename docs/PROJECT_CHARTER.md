@@ -122,9 +122,9 @@ First component to build: document ingestion and searchable
 document collection, followed by the first cited-answer path.
 ```
 
-Proposed free/open-source technologies: Python, Sentence Transformers, BM25, FAISS, RDFLib, LangGraph, FastAPI and SQLite. Ollama will be considered for local LLM inference; Groq may be used only within its free limits. No paid APIs or payment cards will be used. The current frontend is React, but the brief specifies Streamlit or Gradio; this needs lecturer confirmation before treating React as satisfying that requirement.
+Proposed free/open-source technologies: Python, Sentence Transformers, BM25, FAISS, RDFLib, LangGraph, FastAPI and SQLite. The language model is served by the Groq API, used only within its free limits. No paid APIs or payment cards will be used. The interface uses Streamlit, as the brief specifies. Our lecturer told us not to use React.
 
-Privacy measures for the prototype include synthetic data, backend-enforced session ownership, authorization checks on every record access, strict tool allow-lists, input validation, prompt-injection isolation, minimal/redacted logs and a local data-deletion procedure. No real customer data will be sent to hosted LLM services. If Groq is used, prompts will be limited to public documents and synthetic test content; local Ollama is preferred for local processing.
+Privacy measures for the prototype include synthetic data, backend-enforced session ownership, authorization checks on every record access, strict tool allow-lists, input validation, prompt-injection isolation, minimal/redacted logs and a local data-deletion procedure. No real customer data will be sent to hosted LLM services. Because Groq is a hosted service, prompts sent to it will be limited to public documents and synthetic test content.
 
 SQLite will hold structured operational metadata and synthetic complaint records; FAISS (or another approved vector store) will hold dense-search vectors, while BM25 and RDFLib serve their respective retrieval/graph roles. SQLite is not a substitute for the vector database required by R2. A simple SQLite-backed cache may store only public, non-user-specific retrieval results. Cache keys include corpus/index version and filters; entries expire or are invalidated when sources change. Customer-specific answers, histories, complaint records, credentials and action confirmations will not be cached. Authorization and evidence checks still run on cache hits.
 
@@ -145,7 +145,7 @@ We will use GitHub issues and pull requests to divide and track tasks, review ch
 
 ## 9 · Questions for your lecturer
 
-1. The brief requires a Streamlit or Gradio interface, while our current frontend work uses React. Can React be accepted, or must we provide a Streamlit/Gradio interface?
+1. Answered: the brief requires a Streamlit or Gradio interface. Our lecturer told us not to use React and to use Streamlit, so the interface is built with Streamlit.
 2. Are the selected public CBSL and licensed-bank documents acceptable as reference material for the fictional Serendib Bank case, provided we clearly identify their original publishers?
 3. Is the proposed human-baseline comparison and repeated AI-run evaluation suitable as additional evaluation, alongside all required R7 metrics?
 4. Are our proposed evidence-validation, privacy and synthetic-data controls appropriate for the scope of this academic prototype?

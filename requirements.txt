@@ -1,7 +1,7 @@
 # API and application
 fastapi
 uvicorn[standard]
-streamlit
+streamlit>=1.50
 python-multipart
 
 # Agent orchestration and Groq LLM integration
