@@ -25,7 +25,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from dotenv import load_dotenv  # noqa: E402
 
-from serendib_assistant.retrieval.chunks import ChunkFileError, load_chunks  # noqa: E402
+from serendib_assistant.retrieval.chunks import (  # noqa: E402
+    ChunkFileError,
+    check_chunks,
+    load_chunks,
+    unused_keys,
+)
 from serendib_assistant.retrieval.config import load_config, open_chroma  # noqa: E402
 from serendib_assistant.retrieval.dense import (  # noqa: E402
     DenseIndex,
@@ -50,6 +55,18 @@ def main(argv: list[str] | None = None) -> int:
     except ChunkFileError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    # Report problems that do not stop the build but hurt citations or search.
+    for warning in check_chunks(chunks):
+        print(f"Check: {warning}.", file=sys.stderr)
+    extra = unused_keys(args.chunks)
+    if extra:
+        listed = ", ".join(f"{key} ({n})" for key, n in extra.items())
+        print(
+            f"Check: keys the search does not read: {listed}. Fine for extra "
+            "fields, but check for typos (page_number instead of page).",
+            file=sys.stderr,
+        )
 
     # all-MiniLM-L6-v2 reads at most 256 word pieces (about 180 English words,
     # fewer with many numbers). Longer chunks are cut, so warn about them.

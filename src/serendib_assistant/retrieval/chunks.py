@@ -28,6 +28,26 @@ REQUIRED_FIELDS = (
 )
 
 
+OPTIONAL_FIELDS = (
+    "institution",
+    "page",
+    "section",
+    "category",
+    "publication_date",
+    "effective_date",
+    "format",
+)
+# The categories the team agreed on. Others are allowed but reported, because
+# the filter only matches the exact word ("credit card" is not "credit_card").
+CATEGORIES = (
+    "savings",
+    "fixed_deposit",
+    "credit_card",
+    "personal_loan",
+    "complaints",
+    "regulation",
+)
+
 _DIGITS = re.compile(r"[0-9]+")
 _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -157,3 +177,53 @@ def load_chunks(path: str | Path) -> list[Chunk]:
     if not chunks:
         raise ChunkFileError(f"Chunk file is empty: {file_path}")
     return chunks
+
+
+def unused_keys(path: str | Path) -> dict[str, int]:
+    """Keys in the file that the search does not read, with how often they appear.
+
+    Extra fields are allowed, but a misspelled key (for example "page_number"
+    instead of "page") is silently ignored by the loader, so we report them.
+    """
+    known = set(REQUIRED_FIELDS) | set(OPTIONAL_FIELDS)
+    counts: dict[str, int] = {}
+    with Path(path).open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # load_chunks reports broken lines
+            if isinstance(data, dict):
+                for key in data.keys() - known:
+                    counts[key] = counts.get(key, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def check_chunks(chunks: list[Chunk]) -> list[str]:
+    """Problems that do not stop loading but make citations or search worse."""
+    # Imported here to avoid a circular import (bm25 imports Chunk).
+    from serendib_assistant.retrieval.bm25 import tokenize
+
+    def count(test) -> int:
+        return sum(1 for c in chunks if test(c))
+
+    checks = [
+        (count(lambda c: c.source_format == "pdf" and c.page is None),
+         "PDF chunks have no page number (citations need it)"),
+        (count(lambda c: c.source_format == "html" and not c.section),
+         "web-page chunks have no section heading (citations need it)"),
+        (count(lambda c: c.source_format not in ("pdf", "html")),
+         'chunks have no format, or a format other than "pdf" or "html"'),
+        (count(lambda c: not c.category),
+         "chunks have no category (the category filter cannot find them)"),
+        (count(lambda c: c.category and c.category not in CATEGORIES),
+         f"chunks have a category outside the agreed list {', '.join(CATEGORIES)}"),
+        (count(lambda c: not c.institution),
+         "chunks have no institution (the institution filter cannot find them)"),
+        (count(lambda c: len(tokenize(c.text)) < 0.5 * len(c.text.split())),
+         "chunks are mostly not English letters or numbers "
+         "(Sinhala, Tamil or garbled text: keyword search cannot read them)"),
+    ]
+    return [f"{n} of {len(chunks)} {message}" for n, message in checks if n]
