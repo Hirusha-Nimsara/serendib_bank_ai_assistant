@@ -158,3 +158,15 @@ The charter is the short project proposal. Detailed implementation plans are kep
 - [LangGraph Agent Workflow](docs/LANGGRAPH_AGENT_WORKFLOW.md) — current orchestration module and injected service contracts.
 
 **Important:** these documents distinguish existing repository components from planned work. A design description is not evidence that the feature is implemented, integrated or secure. Update the traceability matrix only after implementation and reproducible tests.
+
+## 11. Run the Streamlit interface
+
+The web page is in `ui/streamlit_app.py`. It sends the question to the FastAPI backend and shows the answer, the sources and the tool calls. It does not call the language model itself.
+
+1. Install the packages: `pip install -r requirements.txt`
+2. Copy `.env.example` to `.env`. `API_BASE_URL` is the address of the FastAPI server (default `http://127.0.0.1:8000`).
+3. Start the FastAPI backend on that address. The page needs two endpoints: `GET /health` and `POST /api/chat`. They are not implemented yet, so until then the page shows "Not connected".
+4. From the repository root, run: `streamlit run ui/streamlit_app.py`
+5. Open the address that Streamlit prints (normally http://localhost:8501).
+
+The tests for the page use a fake backend, so they run without FastAPI or Groq: `pytest tests/test_streamlit_app.py tests/test_api_client.py`
