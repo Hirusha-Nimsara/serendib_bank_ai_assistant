@@ -1,0 +1,67 @@
+"""Build the dense search index (Chroma) from the chunk file.
+
+Run from the repository root, after the data pipeline has made the chunks:
+
+    python scripts/build_index.py
+
+Optional arguments override the .env settings:
+
+    python scripts/build_index.py --chunks data/processed/chunks.jsonl \
+        --chroma-dir chroma_db --model sentence-transformers/all-MiniLM-L6-v2
+
+Run it again every time the chunk file changes. The search refuses to start
+with an index that was built from other chunks.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+# The project has no installable package yet, so add src/ to the import path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from dotenv import load_dotenv  # noqa: E402
+
+from serendib_assistant.retrieval.chunks import ChunkFileError, load_chunks  # noqa: E402
+from serendib_assistant.retrieval.config import load_config, open_chroma  # noqa: E402
+from serendib_assistant.retrieval.dense import (  # noqa: E402
+    DenseIndex,
+    SentenceTransformerEmbedder,
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+    config = load_config()
+
+    parser = argparse.ArgumentParser(description="Build the Chroma search index.")
+    parser.add_argument("--chunks", default=config.chunks_path)
+    parser.add_argument("--chroma-dir", default=config.chroma_dir)
+    parser.add_argument("--model", default=config.embedding_model)
+    args = parser.parse_args(argv)
+
+    try:
+        chunks = load_chunks(args.chunks)
+    except ChunkFileError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    started = time.perf_counter()
+    DenseIndex.build(
+        open_chroma(args.chroma_dir),
+        SentenceTransformerEmbedder(args.model),
+        chunks,
+    )
+    seconds = time.perf_counter() - started
+    print(
+        f"Indexed {len(chunks)} chunks from {args.chunks} into {args.chroma_dir} "
+        f"with {args.model} in {seconds:.1f} s."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

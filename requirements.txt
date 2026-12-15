@@ -8,8 +8,10 @@ python-multipart
 langgraph>=0.2.0,<2.0.0
 langchain-groq>=0.2.0,<2.0.0
 
-# Hybrid retrieval (keyword search)
+# Hybrid retrieval (keyword search, dense search, vector database)
 rank_bm25
+chromadb>=1.0
+sentence-transformers>=3.0
 
 # Configuration and data validation
 python-dotenv
