@@ -18,20 +18,35 @@ from serendib_assistant.retrieval.chunks import Chunk
 # so "1,000" and "5.5" stay one token instead of becoming "1", "000", "5", "5".
 _TOKEN = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)*")
 
+# The stopword list from the course labs (Lab 5). Off by default: switch it on
+# with BM25_REMOVE_STOPWORDS=true and keep it only if the test set improves.
+STOPWORDS = frozenset(
+    """a an and are as at be by for from has have i in is it its of on or that the
+    this to was were will with you your my me we our can do does what when where
+    which who how if not am been so too any there much many get""".split()
+)
 
-def tokenize(text: str) -> list[str]:
+
+def tokenize(text: str, remove_stopwords: bool = False) -> list[str]:
     """Lower-case the text and split it into word and number tokens."""
-    return _TOKEN.findall(text.lower())
+    tokens = _TOKEN.findall(text.lower())
+    if remove_stopwords:
+        tokens = [t for t in tokens if t not in STOPWORDS]
+    return tokens
 
 
 class BM25Index:
     """A BM25 index over chunk text (the title is added so it can match too)."""
 
-    def __init__(self, chunks: Sequence[Chunk]) -> None:
+    def __init__(self, chunks: Sequence[Chunk], remove_stopwords: bool = False) -> None:
         if not chunks:
             raise ValueError("BM25Index needs at least one chunk.")
+        self.remove_stopwords = remove_stopwords
         self.chunk_ids = [chunk.chunk_id for chunk in chunks]
-        corpus = [tokenize(f"{chunk.title} {chunk.text}") for chunk in chunks]
+        corpus = [
+            tokenize(f"{chunk.title} {chunk.text}", remove_stopwords)
+            for chunk in chunks
+        ]
         self._bm25 = BM25Okapi(corpus)
 
     def search(
@@ -48,7 +63,7 @@ class BM25Index:
         """
         if top_k < 1:
             return []
-        tokens = tokenize(query)
+        tokens = tokenize(query, self.remove_stopwords)
         if not tokens:
             return []
 

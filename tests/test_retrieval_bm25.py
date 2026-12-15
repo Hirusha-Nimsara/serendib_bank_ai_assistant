@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from serendib_assistant.retrieval.bm25 import BM25Index, tokenize
+from serendib_assistant.retrieval.bm25 import STOPWORDS, BM25Index, tokenize
 from serendib_assistant.retrieval.chunks import load_chunks
 
 SAMPLE = Path(__file__).parent / "fixtures" / "sample_chunks.jsonl"
@@ -50,3 +50,15 @@ def test_no_matching_words_gives_no_results(index):
 def test_empty_chunk_list_is_an_error():
     with pytest.raises(ValueError):
         BM25Index([])
+
+
+def test_stopwords_can_be_removed():
+    assert tokenize("What is the fee", remove_stopwords=True) == ["fee"]
+    assert "the" in STOPWORDS and "fee" not in STOPWORDS
+
+
+def test_stopword_index_still_finds_the_chunk():
+    index = BM25Index(load_chunks(SAMPLE), remove_stopwords=True)
+    hits = index.search("what is the premature withdrawal fee")
+    assert hits[0][0] == "sbn-tariff-005"
+    assert index.search("what is the") == []  # only stopwords left: nothing to search

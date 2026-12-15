@@ -11,7 +11,7 @@ returns them as `evidence` and `citations` for the agent.
 question
   -> metadata filter (optional: institution, category, effective date)
   -> BM25 top 20 (keyword match)   +   dense top 20 (meaning match, Chroma)
-  -> reciprocal rank fusion (k = 60), keep 20
+  -> reciprocal rank fusion (k = 60, optional weights), keep 20
   -> cross-encoder reranking, keep 5
   -> evidence + citations
 ```
@@ -23,10 +23,11 @@ question
 | BM25 | `bm25.py` (rank_bm25, `BM25Okapi`) |
 | Dense search | `dense.py` (sentence-transformers, `all-MiniLM-L6-v2` by default) |
 | Reciprocal rank fusion | `fusion.py` |
-| Cross-encoder reranker | `rerank.py` (`cross-encoder/ms-marco-MiniLM-L-6-v2` by default) |
+| Cross-encoder reranker | `rerank.py` (`cross-encoder/ms-marco-MiniLM-L6-v2` by default) |
 | Metadata filter | `filters.py` (`SearchFilter`) |
 | Vector database | Chroma, saved in `CHROMA_DIR` (`chroma_db/`, not committed) |
 | Recall@5 and MRR | `metrics.py` and `scripts/evaluate_retrieval.py` |
+| Context precision, median and p95 time (Session 5) | `metrics.py` and `scripts/evaluate_retrieval.py` |
 
 ## Input: the chunk file
 
@@ -78,8 +79,34 @@ pip install -r requirements.txt
 cp .env.example .env            # then check CHUNKS_PATH, CHROMA_DIR, model names
 python scripts/build_index.py   # embed all chunks into Chroma (rerun when chunks change)
 python scripts/try_search.py "What is the late payment fee on a credit card?"
-python scripts/evaluate_retrieval.py --questions eval/retrieval_questions.csv
+python scripts/evaluate_retrieval.py --questions eval/test_set.csv --out eval/retrieval_results.csv
 ```
+
+## Test set format
+
+The evaluation script reads the Session 5 test-set format, one row per case:
+
+| Column | Example |
+|---|---|
+| `question` | What is the late payment fee on the gold card? |
+| `type` | `normal`, `multi-hop`, `unanswerable`, `tool` or `follow-up` |
+| `reference_answer` | LKR 1,500 (or `REFUSE` for unanswerable) |
+| `gold_chunk_ids` | `sbs-tariff-004`, several separated by `;`, empty for unanswerable |
+
+`tests/fixtures/sample_test_set.csv` is a small synthetic example. The script
+prints, for BM25 only, BM25 + dense, and the full system: Recall@5, MRR,
+context precision, "found N of M", median and 95th percentile time, then the
+scores per question type. `--out` saves every question's result so the team can
+read each failure, as Session 5 asks.
+
+## Settings to test on the real test set
+
+Keep a change only if the numbers on the same test set go up.
+
+| Setting | How | From |
+|---|---|---|
+| Weighted RRF | `--dense-weight 0.7` (BM25 gets 0.3) | Lab 5, Part 5 |
+| Stopword removal for BM25 | `--remove-stopwords`, or `BM25_REMOVE_STOPWORDS=true` in `.env` | Lab 5 tokenizer |
 
 The first run downloads the two models from Hugging Face (about 90 MB each)
 and caches them. Later runs work offline.

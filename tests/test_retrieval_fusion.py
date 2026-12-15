@@ -33,3 +33,29 @@ def test_top_n_and_empty_lists():
 def test_k_must_be_positive():
     with pytest.raises(ValueError):
         reciprocal_rank_fusion([["A"]], k=0)
+
+
+def test_weights_change_the_order():
+    bm25, dense = ["A", "B"], ["B", "A"]
+    assert reciprocal_rank_fusion([bm25, dense], weights=[0.9, 0.1])[0][0] == "A"
+    assert reciprocal_rank_fusion([bm25, dense], weights=[0.1, 0.9])[0][0] == "B"
+
+
+def test_equal_weights_match_plain_rrf():
+    lists = [["A", "B", "C"], ["C", "A", "E"]]
+    plain = [cid for cid, _ in reciprocal_rank_fusion(lists)]
+    halves = [cid for cid, _ in reciprocal_rank_fusion(lists, weights=[0.5, 0.5])]
+    assert plain == halves
+
+
+def test_lab5_example_order():
+    # Lab 5 cell: rrf([A,B,C,D],[C,A,E,B]) -> A, C, B, E, D
+    fused = reciprocal_rank_fusion([["A", "B", "C", "D"], ["C", "A", "E", "B"]])
+    assert [cid for cid, _ in fused] == ["A", "C", "B", "E", "D"]
+
+
+def test_bad_weights_are_rejected():
+    with pytest.raises(ValueError, match="one weight"):
+        reciprocal_rank_fusion([["A"], ["B"]], weights=[1.0])
+    with pytest.raises(ValueError, match="negative"):
+        reciprocal_rank_fusion([["A"], ["B"]], weights=[1.0, -1.0])

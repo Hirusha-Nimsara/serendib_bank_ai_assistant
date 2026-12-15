@@ -1,0 +1,11 @@
+question,type,reference_answer,gold_chunk_ids
+What is the late payment fee on the classic credit card?,normal,LKR 1200,sbn-tariff-006
+How much does it cost to use another bank's ATM at Sample Bank South?,normal,LKR 25 per withdrawal,sbs-tariff-002
+What is the minimum deposit for a fixed deposit at Sample Bank North?,normal,LKR 25000,sbn-tariff-004
+Can a child open a savings account with no minimum balance?,normal,yes (children's savings account),sbn-tariff-002
+Which bank has the higher late payment fee on credit cards?,multi-hop,Sample Bank South (LKR 1500 vs LKR 1200),sbn-tariff-006;sbs-tariff-004
+If the bank does not fix my complaint who can I go to after the bank's final reply?,multi-hop,escalate to the complaints manager then the financial ombudsman,sbn-complaint-002;reg-fcp-002
+What is Sample Bank North's share price today?,unanswerable,REFUSE,
+Record a complaint that my ATM card was charged twice,tool,the agent records a synthetic complaint after confirmation,
+How old must I be to get a personal loan at Sample Bank North?,normal,21 to 55 years old,sbn-loan-001
+"Is it waived in the first year? (earlier question: What is the classic card annual fee?)",follow-up,yes,sbn-tariff-006

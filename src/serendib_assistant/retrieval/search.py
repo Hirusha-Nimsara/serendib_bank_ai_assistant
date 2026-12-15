@@ -34,6 +34,8 @@ class RetrievalSettings:
     fused_top_k: int = 20
     final_top_k: int = 5
     rrf_k: int = DEFAULT_RRF_K
+    bm25_weight: float = 1.0  # equal weights = plain RRF
+    dense_weight: float = 1.0
 
     def __post_init__(self) -> None:
         for name in ("bm25_top_k", "dense_top_k", "fused_top_k", "final_top_k",
@@ -42,6 +44,10 @@ class RetrievalSettings:
                 raise ValueError(f"{name} must be 1 or more.")
         if self.final_top_k > self.fused_top_k:
             raise ValueError("final_top_k cannot be larger than fused_top_k.")
+        if self.bm25_weight < 0 or self.dense_weight < 0:
+            raise ValueError("Weights cannot be negative.")
+        if self.bm25_weight == 0 and self.dense_weight == 0:
+            raise ValueError("At least one weight must be above 0.")
 
 
 @dataclass(frozen=True)
@@ -96,7 +102,10 @@ class HybridRetriever:
             ]
 
         fused = reciprocal_rank_fusion(
-            [bm25_ids, dense_ids], k=settings.rrf_k, top_n=settings.fused_top_k
+            [bm25_ids, dense_ids],
+            k=settings.rrf_k,
+            top_n=settings.fused_top_k,
+            weights=[settings.bm25_weight, settings.dense_weight],
         )
         if not fused:
             return []

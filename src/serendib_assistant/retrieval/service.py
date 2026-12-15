@@ -42,7 +42,7 @@ def build_retriever(
     )
     return HybridRetriever(
         chunks,
-        BM25Index(chunks),
+        BM25Index(chunks, remove_stopwords=config.bm25_remove_stopwords),
         dense,
         CrossEncoderReranker(config.reranker_model),
         settings,

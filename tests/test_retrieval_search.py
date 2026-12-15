@@ -189,34 +189,101 @@ def test_create_document_search_from_settings(monkeypatch, tmp_path):
 def _load_script(name):
     spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses in the script need this
     spec.loader.exec_module(module)
     return module
 
 
-def test_evaluate_script_compares_three_versions(retriever, tmp_path):
-    script = _load_script("evaluate_retrieval")
-    csv_path = tmp_path / "q.csv"
-    csv_path.write_text(
-        "question,relevant_chunk_ids\n"
-        "late payment fee on the gold card,sbs-tariff-004\n"
-        "how do I escalate a complaint,sbn-complaint-002;reg-fcp-002\n",
-        encoding="utf-8",
-    )
-    cases = script.load_cases(csv_path, set(retriever.chunks_by_id))
-    scores = script.compare(script.variants(retriever), cases, k=5)
-    assert list(scores) == ["BM25 only", "BM25 + dense (RRF)", "BM25 + dense + rerank"]
-    for score in scores.values():
-        assert 0.0 <= score.recall_at_k <= 1.0
-        assert 0.0 <= score.mrr <= 1.0
-        assert score.questions == 2
+SAMPLE_TESTS = ROOT / "tests" / "fixtures" / "sample_test_set.csv"
 
 
-def test_evaluate_script_rejects_unknown_ids(tmp_path):
+def test_sample_test_set_loads_in_the_lecturers_format(retriever):
+    script = _load_script("evaluate_retrieval")
+    cases = script.load_cases(SAMPLE_TESTS, set(retriever.chunks_by_id))
+    assert len(cases) == 10
+    assert {c.type for c in cases} == set(script.TYPES)
+    unanswerable = next(c for c in cases if c.type == "unanswerable")
+    assert unanswerable.gold == frozenset()
+    assert unanswerable.reference_answer == "REFUSE"
+
+
+def test_evaluate_script_compares_three_versions(retriever, tmp_path, capsys):
+    script = _load_script("evaluate_retrieval")
+    cases = script.load_cases(SAMPLE_TESTS, set(retriever.chunks_by_id))
+    all_results = script.compare(script.variants(retriever), cases)
+    assert list(all_results) == ["BM25 only", "BM25 + dense (RRF)",
+                                 "BM25 + dense + rerank"]
+    for results in all_results.values():
+        scores = script.score(results)
+        assert scores.questions == 8  # 10 cases minus unanswerable and tool
+        assert 0.0 <= scores.recall_at_k <= 1.0
+        assert 0.0 <= scores.context_precision <= 1.0
+        assert 0 <= scores.found <= 8
+
+    script.print_report(all_results)
+    out = capsys.readouterr().out
+    assert "10 questions (8 with a gold chunk)" in out
+    assert "of 8" in out
+    assert "p95 ms" in out
+    assert "unanswerable  1 questions, no gold chunk" in out
+
+    out_csv = tmp_path / "results.csv"
+    script.write_results(out_csv, all_results)
+    lines = out_csv.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("version,type,question,gold_chunk_ids,top_5")
+    assert len(lines) == 1 + 3 * 10
+
+
+@pytest.mark.parametrize(
+    "row, message",
+    [
+        ("fee,normal,x,typo-id", "unknown chunk id"),
+        ("fee,weird,x,real-id", "type must be one of"),
+        ("fee,normal,x,", "required for this type"),
+        ("fee,unanswerable,REFUSE,real-id", "no gold chunk"),
+        (",normal,x,real-id", "question is empty"),
+    ],
+)
+def test_evaluate_script_rejects_bad_rows(tmp_path, row, message):
     script = _load_script("evaluate_retrieval")
     csv_path = tmp_path / "q.csv"
-    csv_path.write_text("question,relevant_chunk_ids\nfee,typo-id\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="unknown chunk id"):
+    csv_path.write_text("question,type,reference_answer,gold_chunk_ids\n" + row + "\n",
+                        encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
         script.load_cases(csv_path, {"real-id"})
+
+
+def test_evaluate_script_needs_all_columns(tmp_path):
+    script = _load_script("evaluate_retrieval")
+    csv_path = tmp_path / "q.csv"
+    csv_path.write_text("question,relevant_chunk_ids\nfee,real-id\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing column"):
+        script.load_cases(csv_path, {"real-id"})
+
+
+def test_weighted_settings_change_fusion(dense):
+    bm25_heavy = HybridRetriever(CHUNKS, BM25Index(CHUNKS), dense,
+                                 settings=RetrievalSettings(bm25_weight=1.0,
+                                                            dense_weight=0.0))
+    results = bm25_heavy.retrieve("late payment fee")
+    assert all(r.bm25_rank is not None for r in results)
+    with pytest.raises(ValueError):
+        RetrievalSettings(bm25_weight=0.0, dense_weight=0.0)
+    with pytest.raises(ValueError):
+        RetrievalSettings(dense_weight=-1.0)
+
+
+def test_config_reads_stopword_switch(monkeypatch):
+    from serendib_assistant.retrieval.config import load_config
+
+    monkeypatch.setenv("BM25_REMOVE_STOPWORDS", "true")
+    assert load_config().bm25_remove_stopwords is True
+    monkeypatch.setenv("BM25_REMOVE_STOPWORDS", "no")
+    assert load_config().bm25_remove_stopwords is False
+    monkeypatch.delenv("BM25_REMOVE_STOPWORDS")
+    config = load_config()
+    assert config.bm25_remove_stopwords is False
+    assert config.reranker_model == "cross-encoder/ms-marco-MiniLM-L6-v2"
 
 
 def test_try_search_prints_each_stage(retriever, capsys):
