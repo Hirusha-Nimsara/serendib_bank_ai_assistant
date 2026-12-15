@@ -43,6 +43,8 @@ def reciprocal_rank_fusion(
 
     scores: dict[str, float] = {}
     for ranked, weight in zip(ranked_lists, weights):
+        if weight == 0:
+            continue  # weight 0 switches this search off completely
         seen: set[str] = set()
         for rank, chunk_id in enumerate(ranked, start=1):
             if chunk_id in seen:

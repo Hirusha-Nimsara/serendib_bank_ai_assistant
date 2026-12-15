@@ -46,5 +46,7 @@ def test_no_match_gives_an_empty_set_not_none():
 def test_bad_dates_are_rejected():
     with pytest.raises(ValueError, match="effective_from"):
         SearchFilter(effective_from="2026/01/01")
+    with pytest.raises(ValueError, match="effective_to"):
+        SearchFilter(effective_to="20261231")
     with pytest.raises(ValueError, match="after"):
         SearchFilter(effective_from="2026-06-01", effective_to="2026-01-01")

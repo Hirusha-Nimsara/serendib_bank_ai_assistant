@@ -60,11 +60,21 @@ def test_page_as_text_is_accepted_but_not_words():
         chunk_from_dict(good_chunk(page="four"))
     with pytest.raises(ChunkFileError, match="page"):
         chunk_from_dict(good_chunk(page=0))
+    with pytest.raises(ChunkFileError, match="page"):
+        # superscript 2 passes str.isdigit() but is not a page number
+        chunk_from_dict(good_chunk(page="\u00b2"))
 
 
-def test_bad_date_is_rejected():
+@pytest.mark.parametrize("bad", ["01/03/2026", "20261215", "2026-02-30", 20261215,
+                                 "2026-1-5"])
+def test_bad_date_is_rejected(bad):
     with pytest.raises(ChunkFileError, match="effective_date"):
-        chunk_from_dict(good_chunk(effective_date="01/03/2026"))
+        chunk_from_dict(good_chunk(effective_date=bad))
+
+
+def test_empty_date_is_allowed():
+    assert chunk_from_dict(good_chunk(effective_date="")).effective_date == ""
+    assert chunk_from_dict(good_chunk(effective_date=None)).effective_date == ""
 
 
 def test_broken_json_reports_the_line(tmp_path):

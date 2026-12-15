@@ -12,6 +12,7 @@ Optional keys: institution, page, section, category, publication_date,
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -25,6 +26,10 @@ REQUIRED_FIELDS = (
     "publisher",
     "source_url",
 )
+
+
+_DIGITS = re.compile(r"[0-9]+")
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 class ChunkFileError(ValueError):
@@ -62,7 +67,8 @@ def _clean_page(value: Any, where: str) -> int | None:
         raise ChunkFileError(f"{where}: 'page' must be a whole number.")
     if isinstance(value, int):
         page = value
-    elif isinstance(value, str) and value.strip().isdigit():
+    elif isinstance(value, str) and _DIGITS.fullmatch(value.strip()):
+        # Only plain 0-9 digits: "²" passes str.isdigit() but is not a page number.
         page = int(value.strip())
     else:
         raise ChunkFileError(f"{where}: 'page' must be a whole number.")
@@ -72,14 +78,25 @@ def _clean_page(value: Any, where: str) -> int | None:
 
 
 def _clean_date(value: Any, field: str, where: str) -> str:
-    """Dates must be YYYY-MM-DD so they sort and compare correctly."""
-    text = _clean_text(value)
+    """Dates must be YYYY-MM-DD so they sort and compare correctly.
+
+    Python's date.fromisoformat also accepts "20261215", so the shape is
+    checked first. A date given as a number is an error, not an empty value.
+    """
+    if value is None or value == "":
+        return ""
+    message = f"{where}: '{field}' must be a YYYY-MM-DD date."
+    if not isinstance(value, str):
+        raise ChunkFileError(message)
+    text = value.strip()
     if not text:
         return ""
+    if not _ISO_DATE.fullmatch(text):
+        raise ChunkFileError(message)
     try:
-        date.fromisoformat(text)
+        date.fromisoformat(text)  # also rejects impossible dates like 2026-02-30
     except ValueError as exc:
-        raise ChunkFileError(f"{where}: '{field}' must be a YYYY-MM-DD date.") from exc
+        raise ChunkFileError(message) from exc
     return text
 
 

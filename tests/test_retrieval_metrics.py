@@ -58,13 +58,15 @@ def test_evaluate_reports_precision_and_found_count():
     assert scores.context_precision == pytest.approx((1 + 0.5 + 0) / 3)
 
 
-def test_percentile_median_and_p95():
+def test_percentile_matches_pandas():
+    # Same results as pandas Series.median() / quantile(0.95), used in Lab 9.
     values = list(range(1, 101))  # 1..100
-    assert percentile(values, 50) == 50
-    assert percentile(values, 95) == 95
-    assert percentile([7.0], 95) == 7.0
+    assert percentile(values, 50) == pytest.approx(50.5)
+    assert percentile(values, 95) == pytest.approx(95.05)
+    assert percentile([1, 3], 50) == 2
     assert percentile([3, 1, 2], 50) == 2
+    assert percentile([7.0], 95) == 7.0
     with pytest.raises(ValueError):
         percentile([], 50)
     with pytest.raises(ValueError):
-        percentile([1], 0)
+        percentile([1], 101)

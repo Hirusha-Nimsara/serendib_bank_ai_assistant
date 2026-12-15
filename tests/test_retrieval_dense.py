@@ -80,6 +80,13 @@ def test_open_checks_the_index_matches(client, name):
         DenseIndex.open(client, other_model, CHUNKS, collection_name=name)
 
 
+def test_incomplete_index_is_refused(client, name):
+    index = DenseIndex.build(client, FakeEmbedder(), CHUNKS, collection_name=name)
+    index.collection.delete(ids=[CHUNKS[0].chunk_id])  # as if the build stopped early
+    with pytest.raises(IndexNotReadyError, match="stopped early"):
+        DenseIndex.open(client, FakeEmbedder(), CHUNKS, collection_name=name)
+
+
 def test_rebuild_replaces_the_old_index(client, name):
     DenseIndex.build(client, FakeEmbedder(), CHUNKS, collection_name=name)
     index = DenseIndex.build(client, FakeEmbedder(), CHUNKS[:3], collection_name=name)
@@ -130,3 +137,29 @@ def test_build_index_script(monkeypatch, tmp_path, capsys):
                            "--chroma-dir", str(chroma_dir)])
     assert missing == 1
     assert "not found" in capsys.readouterr().err
+
+
+def test_build_index_warns_about_long_chunks(monkeypatch, tmp_path, capsys):
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "build_index_long", ROOT / "scripts" / "build_index.py"
+    )
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    class NamedFake(FakeEmbedder):
+        def __init__(self, model_name):
+            super().__init__()
+            self.model_name = model_name
+
+    monkeypatch.setattr(script, "SentenceTransformerEmbedder", NamedFake)
+    long_text = " ".join(["fee"] * 300)
+    chunk = {"chunk_id": "long-1", "document_id": "d", "text": long_text, "title": "T",
+             "publisher": "P", "source_url": "https://example.org/t"}
+    path = tmp_path / "long.jsonl"
+    path.write_text(json.dumps(chunk) + "\n", encoding="utf-8")
+    code = script.main(["--chunks", str(path), "--chroma-dir", str(tmp_path / "c"),
+                        "--model", "fake"])
+    assert code == 0
+    assert "1 of 1 chunks have more than 180 words" in capsys.readouterr().err

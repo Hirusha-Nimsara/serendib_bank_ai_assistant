@@ -7,20 +7,26 @@ and dense search only return allowed chunks.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 
 from serendib_assistant.retrieval.chunks import Chunk
 
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
 
 def _check_date(value: str | None, name: str) -> None:
     if value is None:
         return
+    message = f"{name} must be a YYYY-MM-DD date."
+    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+        raise ValueError(message)
     try:
         date.fromisoformat(value)
     except ValueError as exc:
-        raise ValueError(f"{name} must be a YYYY-MM-DD date.") from exc
+        raise ValueError(message) from exc
 
 
 @dataclass(frozen=True)

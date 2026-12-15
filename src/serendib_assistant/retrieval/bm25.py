@@ -14,8 +14,10 @@ from rank_bm25 import BM25Okapi
 
 from serendib_assistant.retrieval.chunks import Chunk
 
-# Words are letters and digits. Numbers keep their commas and decimal points,
-# so "1,000" and "5.5" stay one token instead of becoming "1", "000", "5", "5".
+# Words are letters and digits. Numbers keep their decimal points and are read
+# with their commas, so "1,000" and "5.5" stay one token instead of becoming
+# "1", "000", "5", "5". The thousands commas are then removed, so "1,500" and
+# "1500" match. This only changes the search tokens, never the cited text.
 _TOKEN = re.compile(r"[a-z0-9]+(?:[.,][0-9]+)*")
 
 # The stopword list from the course labs (Lab 5). Off by default: switch it on
@@ -29,7 +31,10 @@ STOPWORDS = frozenset(
 
 def tokenize(text: str, remove_stopwords: bool = False) -> list[str]:
     """Lower-case the text and split it into word and number tokens."""
-    tokens = _TOKEN.findall(text.lower())
+    tokens = [
+        t.replace(",", "") if t[0].isdigit() else t
+        for t in _TOKEN.findall(text.lower())
+    ]
     if remove_stopwords:
         tokens = [t for t in tokens if t not in STOPWORDS]
     return tokens

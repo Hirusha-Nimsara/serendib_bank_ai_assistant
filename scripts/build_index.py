@@ -32,6 +32,8 @@ from serendib_assistant.retrieval.dense import (  # noqa: E402
     SentenceTransformerEmbedder,
 )
 
+LONG_WORDS = 180
+
 
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
@@ -48,6 +50,17 @@ def main(argv: list[str] | None = None) -> int:
     except ChunkFileError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    # all-MiniLM-L6-v2 reads at most 256 word pieces (about 180 English words,
+    # fewer with many numbers). Longer chunks are cut, so warn about them.
+    long_chunks = [c for c in chunks if len(f"{c.title} {c.text}".split()) > LONG_WORDS]
+    if long_chunks:
+        print(
+            f"Warning: {len(long_chunks)} of {len(chunks)} chunks have more than "
+            f"{LONG_WORDS} words. The embedding model may not read their end. "
+            "Ask the data pipeline for shorter chunks.",
+            file=sys.stderr,
+        )
 
     started = time.perf_counter()
     DenseIndex.build(
