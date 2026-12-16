@@ -280,6 +280,34 @@ def test_sha256_duplicate_detection():
     assert first != different
 
 
+def test_second_copy_of_the_same_pdf_needs_review(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short page
+    first = tmp_path / "tariff.pdf"
+    second = tmp_path / "tariff_copy.pdf"
+    make_pdf(first, "PIN replacement fee LKR 200 per request.")
+    shutil.copy(first, second)
+    register = tmp_path / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A", local_path=str(first)),
+        approved_row(document_id="DOC-B", local_path=str(second)),
+    ])
+    output = tmp_path / "chunks.jsonl"
+    report = tmp_path / "report.txt"
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--report", str(report),
+    ])
+
+    assert code == 0
+    lines = report.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("ACCEPTED DOC-A")
+    assert lines[1].startswith("NEEDS_REVIEW DOC-B: exact duplicate of DOC-A")
+    # The same text must not be in the search twice.
+    assert {chunk.document_id for chunk in load_chunks(output)} == {"DOC-A"}
+
+
 def test_read_register_rejects_duplicate_ids(tmp_path, monkeypatch):
     register = tmp_path / "source_register.csv"
 
