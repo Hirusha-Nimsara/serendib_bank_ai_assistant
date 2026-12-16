@@ -410,6 +410,20 @@ def table_line(cells: list[str]) -> str:
     return " | ".join(cells)
 
 
+def header_size(rows: list[list[str]]) -> int:
+    """How many rows at the top of a table are its header.
+
+    Bank tariffs number their rows (1, 2, 3 ...). Everything above the first
+    numbered row is the header: often a title row plus the column names.
+    At most 3 rows. A table without numbered rows has a one-row header.
+    Check the header in --preview when validating.
+    """
+    for index, row in enumerate(rows[:4]):
+        if index > 0 and row[0].strip().rstrip(".").isdigit():
+            return index
+    return 1
+
+
 def table_pieces(rows: list[list[str]]) -> list[str]:
     """Turn a table into text pieces: header row first, one row per line.
 
@@ -419,18 +433,18 @@ def table_pieces(rows: list[list[str]]) -> list[str]:
     Lab 8 Part 4 ("search small, send big"): a whole table is one unit.
     A long table is split only between rows, and every piece repeats the
     header, so a row is never cut in half (a cut row is a chunking failure).
-    The first row is taken as the header; check this when validating.
     """
     if not rows:
         return []
 
-    header = table_line(rows[0])
-    header_words = sum(len(cell.split()) for cell in rows[0])
+    size = header_size(rows)
+    header = "\n".join(table_line(row) for row in rows[:size])
+    header_words = sum(len(cell.split()) for row in rows[:size] for cell in row)
 
     pieces = []
     current: list[str] = []
     words = header_words
-    for row in rows[1:]:
+    for row in rows[size:]:
         row_words = sum(len(cell.split()) for cell in row)
         if current and words + row_words > TABLE_MAX_WORDS:
             pieces.append(header + "\n" + "\n".join(current))

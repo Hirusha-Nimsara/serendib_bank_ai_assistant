@@ -731,3 +731,35 @@ def test_preview_of_an_unknown_document_says_so(tmp_path, capsys):
 
     assert code == 1
     assert "DOC-999 is not in the register." in capsys.readouterr().out
+
+
+# ---- Table header (found on the real People's Bank tariff) -----------------
+
+TARIFF_ROWS = [
+    ["", "", "People's Bank Fee Structure (Rs)", "", ""],
+    ["No.", "Type of Charge", "Platinum", "Gold", "Classic"],
+    ["1", "Interest Rate % p.a.", "28%", "28%", "28%"],
+] + [
+    [str(i), f"Charge number {i} for every card type", "100", "100", "100"]
+    for i in range(2, 40)
+]
+
+
+def test_header_is_every_row_above_the_first_numbered_row():
+    assert ingestion.header_size(TARIFF_ROWS) == 2
+
+
+def test_table_without_numbered_rows_has_a_one_row_header():
+    rows = [["Service", "Fee"], ["PIN replacement", "LKR 200"]]
+
+    assert ingestion.header_size(rows) == 1
+
+
+def test_every_piece_repeats_the_title_and_the_column_names():
+    pieces = ingestion.table_pieces(TARIFF_ROWS)
+
+    assert len(pieces) > 1
+    for piece in pieces:
+        lines = ingestion.clean_lines(piece).splitlines()  # as make_chunk does
+        assert lines[0] == "| | People's Bank Fee Structure (Rs) | |"
+        assert lines[1] == "No. | Type of Charge | Platinum | Gold | Classic"
