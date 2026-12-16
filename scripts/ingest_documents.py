@@ -48,7 +48,8 @@ REPORT_FILE = OUTPUT_DIR / "ingestion_report.txt"
 # S03 Step 2 and Lab 7 Part 1 (make_chunks): fixed word windows with overlap.
 # A window has 150 words and the next one starts 120 words later, so two
 # neighbours share 30 words. A last piece under 60 words is joined to the one
-# before it, so every chunk has about 120-180 words (a joined one is < 180).
+# before it. So a long text gives chunks of 60-179 words, most of them 150.
+# A short page or section is one chunk of its own, even if it has few words.
 # The title is put in front of every chunk at search time: bm25.py and
 # dense.py both use "title + text", so the stored text stays clean to cite.
 MAX_WORDS = 150
@@ -344,8 +345,9 @@ def find_pdf(row: dict[str, str]) -> Path:
 def split_words(text: str) -> list[str]:
     """Cut text into windows of MAX_WORDS words with OVERLAP_WORDS overlap.
 
-    If the last window adds fewer than MIN_LAST_WORDS words, it is joined to
-    the window before it instead of becoming a tiny chunk of its own.
+    If the last window has fewer than MIN_LAST_WORDS words (the overlap words
+    count too), it is joined to the window before it instead of becoming a
+    tiny chunk of its own. A text shorter than one window is one chunk.
     """
     words = text.split()
     step = MAX_WORDS - OVERLAP_WORDS
