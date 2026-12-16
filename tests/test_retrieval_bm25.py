@@ -14,7 +14,17 @@ def index():
 
 
 def test_tokenize_keeps_numbers_whole():
-    assert tokenize("Fee: LKR 1,000 at 5.5%!") == ["fee", "lkr", "1,000", "at", "5.5"]
+    assert tokenize("Fee: LKR 1,000 at 5.5%!") == ["fee", "lkr", "1000", "at", "5.5"]
+
+
+def test_number_with_or_without_comma_matches():
+    assert tokenize("LKR 1,500") == tokenize("LKR 1500") == ["lkr", "1500"]
+    assert tokenize("1,500.75") == ["1500.75"]
+
+
+def test_question_without_comma_finds_number_with_comma(index):
+    # The chunk says "LKR 1,500"; the question writes 1500.
+    assert index.search("late payment fee 1500")[0][0] == "sbs-tariff-004"
 
 
 def test_exact_words_find_the_right_chunk(index):

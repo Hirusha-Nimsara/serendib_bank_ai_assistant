@@ -59,3 +59,8 @@ def test_bad_weights_are_rejected():
         reciprocal_rank_fusion([["A"], ["B"]], weights=[1.0])
     with pytest.raises(ValueError, match="negative"):
         reciprocal_rank_fusion([["A"], ["B"]], weights=[1.0, -1.0])
+
+
+def test_weight_zero_switches_a_list_off():
+    fused = reciprocal_rank_fusion([["A"], ["B"]], weights=[1, 0])
+    assert [chunk_id for chunk_id, _ in fused] == ["A"]

@@ -154,6 +154,11 @@ class DenseIndex:
             raise IndexNotReadyError(
                 f"The dense index was built from different chunks. {rebuild}"
             )
+        if collection.count() != len(chunks):
+            raise IndexNotReadyError(
+                f"The dense index has {collection.count()} chunks, not {len(chunks)}; "
+                f"the last build probably stopped early. {rebuild}"
+            )
         if saved.get("embedding_model") != embedder.model_name:
             raise IndexNotReadyError(
                 "The dense index was built with the model "

@@ -63,14 +63,17 @@ def context_precision(
 
 
 def percentile(values: Sequence[float], percent: float) -> float:
-    """Nearest-rank percentile: 50 = median, 95 = the 95th percentile."""
+    """Percentile with linear interpolation, the same as pandas' quantile()
+    that Lab 9 uses: 50 = the median, 95 = the 95th percentile."""
     if not values:
         raise ValueError("No values.")
-    if not 0 < percent <= 100:
+    if not 0 <= percent <= 100:
         raise ValueError("percent must be between 0 and 100.")
     ordered = sorted(values)
-    index = math.ceil(percent / 100 * len(ordered)) - 1
-    return ordered[max(index, 0)]
+    position = (len(ordered) - 1) * percent / 100
+    low = math.floor(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
 @dataclass(frozen=True)
