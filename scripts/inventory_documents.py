@@ -16,8 +16,10 @@ BASE_FIELDS = [
     "local_path", "category", "document_status", "version",
 ]
 
+# Review columns filled by hand. The inventory adds them if they are missing.
+REVIEW_FIELDS = ["validation_status", "approval_status"]
 INVENTORY_FIELDS = ["page_count", "file_size_bytes", "sha256"]
-FIELDS = BASE_FIELDS + INVENTORY_FIELDS
+FIELDS = BASE_FIELDS + REVIEW_FIELDS + INVENTORY_FIELDS
 
 
 def register_fields(old_fields):
@@ -160,7 +162,9 @@ def main():
                     "notes": notes,
                     "local_path": relative_path,
                     "category": "",
-                    "document_status": "Pending verification",
+                    "document_status": "needs_review",
+                    "validation_status": "pending_review",
+                    "approval_status": "pending",
                     "version": "",
                     "page_count": str(page_count),
                     "file_size_bytes": str(path.stat().st_size),

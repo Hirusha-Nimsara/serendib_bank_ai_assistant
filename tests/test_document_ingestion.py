@@ -1,10 +1,12 @@
 
+import csv
 import json
 
 import pymupdf
 import pytest
 
 from scripts import ingest_documents as ingestion
+from serendib_assistant.retrieval.chunks import load_chunks
 
 
 def sample_row(**overrides):
@@ -21,7 +23,7 @@ def sample_row(**overrides):
         "licence_or_terms": "Test only",
         "permission_status": "Pending verification",
         "local_path": "",
-        "category": "testing",
+        "category": "credit_card",
         "document_status": "pending",
         "approval_status": "pending",
         "validation_status": "pending_review",
@@ -274,3 +276,173 @@ def test_empty_inventory_is_not_success(tmp_path, monkeypatch):
 
     with pytest.raises(FileNotFoundError):
         ingestion.read_register()
+
+# ---- Register gate -------------------------------------------------------
+
+
+def approved_row(**overrides):
+    """A register row that passes every check of the gate."""
+    row = sample_row(
+        permission_status="Reuse permitted",
+        document_status="accepted",
+        validation_status="validated",
+        approval_status="approved",
+    )
+    row.update(overrides)
+    return row
+
+
+def write_register(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(approved_row()))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def make_pdf(path, text):
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), text)
+        document.save(path)
+
+
+def test_register_problems_is_empty_for_a_complete_row():
+    assert ingestion.register_problems(approved_row()) == []
+
+
+@pytest.mark.parametrize(
+    "field", ["document_title", "publisher", "source_url", "institution"]
+)
+def test_register_problems_finds_empty_required_field(field):
+    problems = ingestion.register_problems(approved_row(**{field: "  "}))
+
+    assert f"{field} is empty" in problems
+
+
+def test_register_problems_rejects_category_outside_the_agreed_list():
+    problems = ingestion.register_problems(approved_row(category="Savings"))
+
+    assert any(problem.startswith("category 'Savings'") for problem in problems)
+
+
+def test_register_problems_rejects_unknown_status_and_bad_date():
+    row = approved_row(
+        document_status="Pending verification",
+        effective_date="01/06/2026",
+    )
+
+    problems = ingestion.register_problems(row)
+
+    assert len(problems) == 2
+    assert any("document_status" in problem for problem in problems)
+    assert any("effective_date" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("status", ["accepted", "accepted_after_ocr", "Accepted"])
+def test_gate_lets_an_approved_row_through(status):
+    assert ingestion.gate(approved_row(document_status=status)) == ("", "")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "label"),
+    [
+        ({"permission_status": "Reference only"}, ingestion.SKIPPED),
+        ({"permission_status": "Pending verification"}, ingestion.SKIPPED),
+        ({"document_status": "rejected"}, ingestion.SKIPPED),
+        ({"approval_status": "rejected"}, ingestion.SKIPPED),
+        ({"publisher": ""}, ingestion.NEEDS_REVIEW),
+        ({"category": ""}, ingestion.NEEDS_REVIEW),
+        ({"document_status": "needs_review"}, ingestion.NEEDS_REVIEW),
+        ({"validation_status": "pending_review"}, ingestion.NEEDS_REVIEW),
+        ({"approval_status": ""}, ingestion.NEEDS_REVIEW),
+    ],
+)
+def test_gate_blocks_rows_that_are_not_ready(overrides, label):
+    found, reason = ingestion.gate(approved_row(**overrides))
+
+    assert found == label
+    assert reason
+
+
+def test_main_writes_one_report_line_per_document(tmp_path):
+    pdf = tmp_path / "fees.pdf"
+    make_pdf(pdf, "PIN replacement fee LKR 200 per request.")
+    register = tmp_path / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A", local_path=str(pdf)),
+        approved_row(document_id="DOC-B", permission_status="Reference only"),
+        approved_row(document_id="DOC-C", publisher=""),
+        approved_row(
+            document_id="DOC-D", local_path=str(tmp_path / "missing.pdf")
+        ),
+    ])
+    output = tmp_path / "out" / "chunks.jsonl"
+    report = tmp_path / "out" / "report.txt"
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--report", str(report),
+    ])
+
+    assert code == 0
+    lines = report.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("ACCEPTED DOC-A")
+    assert lines[1].startswith("SKIPPED DOC-B")
+    assert lines[2].startswith("NEEDS_REVIEW DOC-C: publisher is empty")
+    assert lines[3].startswith("FAILED DOC-D")
+    assert "accepted 1 | skipped 1 | needs review 1 | failed 1" in lines[5]
+    # Only the accepted document is written, and the search loader reads it.
+    chunks = load_chunks(output)
+    assert {chunk.document_id for chunk in chunks} == {"DOC-A"}
+
+
+@pytest.mark.parametrize(
+    ("document_status", "label"),
+    [("accepted", "NEEDS_REVIEW"), ("accepted_after_ocr", "ACCEPTED")],
+)
+def test_main_needs_accepted_after_ocr_for_ocr_pages(
+    tmp_path, monkeypatch, document_status, label
+):
+    def fake_extract_pdf(row):
+        chunk = ingestion.make_chunk(
+            row, "Text read by OCR.", 1, page=1, source_format="pdf",
+            extraction_method="tesseract_ocr",
+        )
+        return [chunk], "a" * 64, []
+
+    monkeypatch.setattr(ingestion, "extract_pdf", fake_extract_pdf)
+    register = tmp_path / "register.csv"
+    write_register(register, [approved_row(document_status=document_status)])
+    report = tmp_path / "report.txt"
+
+    ingestion.main([
+        "--register", str(register),
+        "--output", str(tmp_path / "chunks.jsonl"),
+        "--report", str(report),
+    ])
+
+    assert report.read_text(encoding="utf-8").startswith(label)
+
+
+def test_check_register_lists_problems_and_writes_nothing(tmp_path, capsys):
+    register = tmp_path / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A"),
+        approved_row(document_id="DOC-B", institution="CBSL", category=""),
+    ])
+    output = tmp_path / "chunks.jsonl"
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--check-register",
+    ])
+
+    printed = capsys.readouterr().out
+    assert code == 1
+    assert "DOC-A: READY" in printed
+    assert "DOC-B: NEEDS_REVIEW - category ''" in printed
+    assert "CBSL" in printed
+    assert "2 rows: 1 ready to ingest, 1 with problems." in printed
+    assert not output.exists()

@@ -1,15 +1,18 @@
-
 """Ingest PDF and HTML documents into JSONL chunks.
 
 Run from the repository root:
     python scripts/ingest_documents.py
+    python scripts/ingest_documents.py --check-register   (only check the register)
 
-Only documents with reuse permission, accepted document status,
-validated extraction, and explicit approval are indexed.
+The source register is the gate. A document is ingested only when its row has
+an indexable permission, document_status accepted (or accepted_after_ocr),
+validation_status validated, approval_status approved, and complete metadata.
+Every document gets one report line: ACCEPTED, SKIPPED, NEEDS_REVIEW or FAILED.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import json
@@ -17,6 +20,7 @@ import os
 import re
 import sys
 import unicodedata
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -28,6 +32,12 @@ from bs4 import BeautifulSoup
 fitz = pymupdf
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# The project has no installable package yet, so add src/ to the import path.
+sys.path.insert(0, str(ROOT / "src"))
+
+from serendib_assistant.retrieval.chunks import CATEGORIES  # noqa: E402
+
 REGISTER = ROOT / "data/source_register/source_register.csv"
 RAW_DIR = ROOT / "data/raw"
 OUTPUT_DIR = ROOT / "data/processed"
@@ -49,6 +59,41 @@ REQUIRED_REGISTER_FIELDS = {
     "licence_or_terms",
     "permission_status",
 }
+
+# Allowed values for the status columns (data/source_register/README.md).
+PERMISSION_VALUES = (
+    "Pending verification",
+    "Reuse permitted",
+    "Permission required",
+    "Reference only",
+    "Excluded",
+)
+DOCUMENT_STATUS_VALUES = (
+    "accepted",
+    "accepted_after_ocr",
+    "needs_review",
+    "rejected",
+)
+VALIDATION_VALUES = ("pending_review", "validated", "needs_review")
+APPROVAL_VALUES = ("pending", "approved", "rejected")
+FORMAT_VALUES = ("pdf", "html")
+
+# Only these permission values may be indexed. Team decision still open:
+# to allow public "Reference only" documents for the academic demo, add
+# "Reference only" here after the lecturer agrees.
+INDEXABLE_PERMISSIONS = ("Reuse permitted",)
+ACCEPTED_DOCUMENT_STATUSES = ("accepted", "accepted_after_ocr")
+
+# The search loader refuses a chunk with an empty title, publisher or URL,
+# and the institution filter needs institution, so all four must be filled.
+NOT_EMPTY_FIELDS = ("document_title", "publisher", "source_url", "institution")
+DATE_FIELDS = ("publication_date", "effective_date", "collection_date")
+
+# Report labels, one per document.
+ACCEPTED = "ACCEPTED"          # chunks written
+SKIPPED = "SKIPPED"            # the register says: do not use this document
+NEEDS_REVIEW = "NEEDS_REVIEW"  # a person must check or fill something first
+FAILED = "FAILED"              # the code tried and something broke
 
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -95,11 +140,12 @@ def valid_date(value: str, field: str, document_id: str) -> str:
         ) from exc
 
 
-def read_register() -> list[dict[str, str]]:
-    if not REGISTER.is_file():
-        raise FileNotFoundError(f"Source register not found: {REGISTER}")
+def read_register(path: Path | None = None) -> list[dict[str, str]]:
+    path = path or REGISTER
+    if not path.is_file():
+        raise FileNotFoundError(f"Source register not found: {path}")
 
-    with REGISTER.open(encoding="utf-8-sig", newline="") as handle:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         fields = set(reader.fieldnames or [])
         missing = REQUIRED_REGISTER_FIELDS - fields
@@ -118,6 +164,103 @@ def read_register() -> list[dict[str, str]]:
         raise ValueError("Duplicate document_id found in source register.")
 
     return rows
+
+
+def same_text(value: str) -> str:
+    """Compare register values without caring about case or extra spaces."""
+    return (value or "").strip().lower()
+
+
+def is_one_of(value: str, allowed: tuple[str, ...]) -> bool:
+    return same_text(value) in [same_text(item) for item in allowed]
+
+
+def register_problems(row: dict[str, str]) -> list[str]:
+    """List everything wrong in one register row. An empty list means complete.
+
+    Blank status columns are not problems here: blank just means "not reviewed
+    yet", and the gate treats it that way.
+    """
+    problems = []
+
+    for field in NOT_EMPTY_FIELDS:
+        if not row.get(field, "").strip():
+            problems.append(f"{field} is empty")
+
+    category = row.get("category", "").strip()
+    if category not in CATEGORIES:
+        problems.append(
+            f"category {category!r} is not one of: {', '.join(CATEGORIES)}"
+        )
+
+    if not is_one_of(row.get("format", ""), FORMAT_VALUES):
+        problems.append(f"format {row.get('format', '')!r} is not pdf or html")
+
+    status_columns = {
+        "permission_status": PERMISSION_VALUES,
+        "document_status": DOCUMENT_STATUS_VALUES,
+        "validation_status": VALIDATION_VALUES,
+        "approval_status": APPROVAL_VALUES,
+    }
+    for column, allowed in status_columns.items():
+        value = row.get(column, "").strip()
+        if value and not is_one_of(value, allowed):
+            problems.append(f"{column} {value!r} is not an allowed value")
+
+    document_id = row.get("document_id", "").strip()
+    for field in DATE_FIELDS:
+        try:
+            valid_date(row.get(field, ""), field, document_id)
+        except ValueError:
+            problems.append(f"{field} {row.get(field)!r} is not YYYY-MM-DD")
+
+    return problems
+
+
+def gate(row: dict[str, str]) -> tuple[str, str]:
+    """Decide from the register row alone if a document may be ingested.
+
+    Returns (label, reason). An empty label means: go ahead and extract.
+    """
+    document_status = same_text(row.get("document_status", ""))
+    validation = same_text(row.get("validation_status", ""))
+    approval = same_text(row.get("approval_status", ""))
+    permission = row.get("permission_status", "").strip()
+
+    if document_status == "rejected":
+        return SKIPPED, "document_status is 'rejected'"
+
+    if approval == "rejected":
+        return SKIPPED, "approval_status is 'rejected'"
+
+    if not is_one_of(permission, INDEXABLE_PERMISSIONS):
+        return SKIPPED, (
+            f"permission_status is {permission or 'blank'!r}; only "
+            f"{', '.join(INDEXABLE_PERMISSIONS)} may be indexed"
+        )
+
+    problems = register_problems(row)
+    if problems:
+        return NEEDS_REVIEW, "; ".join(problems)
+
+    if not is_one_of(document_status, ACCEPTED_DOCUMENT_STATUSES):
+        return NEEDS_REVIEW, (
+            "document_status must be accepted or accepted_after_ocr "
+            f"(found {document_status or 'blank'!r})"
+        )
+
+    if validation != "validated":
+        return NEEDS_REVIEW, (
+            f"validation_status must be 'validated' "
+            f"(found {validation or 'blank'!r})"
+        )
+
+    if approval != "approved":
+        return NEEDS_REVIEW, (
+            f"approval_status must be 'approved' (found {approval or 'blank'!r})"
+        )
+
+    return "", ""
 
 
 def find_pdf(row: dict[str, str]) -> Path:
@@ -261,10 +404,6 @@ def extract_pdf(
             text = clean_text(page.get_text("text"))
 
             extraction_method = "native_text"
-            validation_status = (
-                row.get("validation_status", "pending_review").strip()
-                or "pending_review"
-            )
 
             # OCR fallback for scanned PDF pages.
             if not text:
@@ -319,7 +458,6 @@ def extract_pdf(
                     )
 
                 extraction_method = "tesseract_ocr"
-                validation_status = "needs_review"
 
             if text.count("\ufffd") > 2:
                 raise ValueError(
@@ -358,7 +496,6 @@ def extract_pdf(
                         page=page_number,
                         source_format="pdf",
                         extraction_method=extraction_method,
-                        validation_status=validation_status,
                     )
                 )
 
@@ -433,148 +570,152 @@ def extract_html(
     return result, digest, warnings
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Turn approved register documents into chunks.jsonl."
+    )
+    parser.add_argument("--register", type=Path, default=REGISTER,
+                        help="source register CSV")
+    parser.add_argument("--output", type=Path, default=OUTPUT_FILE,
+                        help="chunk file to write (JSON Lines)")
+    parser.add_argument("--report", type=Path, default=REPORT_FILE,
+                        help="text report to write")
+    parser.add_argument("--check-register", action="store_true",
+                        help="only list register problems; ingest nothing")
+    return parser.parse_args(argv)
+
+
+def check_register(rows: list[dict[str, str]]) -> int:
+    """Print every register problem and what the gate would do. Ingest nothing.
+
+    Returns 0 when no row has a problem, otherwise 1.
+    """
+    rows_with_problems = 0
+    ready = 0
+
+    for row in rows:
+        document_id = row.get("document_id", "").strip()
+        label, reason = gate(row)
+        problems = register_problems(row)
+
+        if label:
+            print(f"{document_id}: {label} - {reason}")
+        else:
+            ready += 1
+            print(f"{document_id}: READY")
+
+        # A NEEDS_REVIEW reason already lists the problems; don't repeat them.
+        if problems and label != NEEDS_REVIEW:
+            for problem in problems:
+                print(f"    - {problem}")
+
+        if problems:
+            rows_with_problems += 1
+
+    institutions = Counter(row.get("institution", "").strip() for row in rows)
+    print("\nInstitutions (each bank must be spelled one way only):")
+    for name, count in sorted(institutions.items()):
+        print(f"    {count:3d}  {name or '(empty)'}")
+
+    print(
+        f"\n{len(rows)} rows: {ready} ready to ingest, "
+        f"{rows_with_problems} with problems."
+    )
+    return 1 if rows_with_problems else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    rows = read_register(args.register)
+
+    if args.check_register:
+        return check_register(rows)
 
     print("Serendib document ingestion")
-    print(f"Repository: {ROOT}")
-
-    rows = read_register()
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"Register: {args.register}")
 
     accepted_chunks = []
     report = []
+    counts: Counter[str] = Counter()
 
     seen_hashes: dict[str, str] = {}
     seen_chunk_ids: set[str] = set()
 
+    def note(label: str, document_id: str, reason: str) -> None:
+        report.append(f"{label} {document_id}: {reason}")
+        counts[label] += 1
+
     for row in rows:
-
         document_id = row["document_id"].strip()
-        permission = row["permission_status"].strip().lower()
-        status = row.get("document_status", "").strip().lower()
 
-        if permission != "reuse permitted":
-            report.append(
-                f"SKIPPED {document_id}: permission status is "
-                f"{row['permission_status']!r}."
-            )
+        # 1. The register decides first; nothing is read for a blocked row.
+        label, reason = gate(row)
+        if label:
+            note(label, document_id, reason)
             continue
 
-        if status != "accepted":
-            report.append(
-                f"SKIPPED {document_id}: document_status must be "
-                f"'accepted'; found {status or 'blank'}."
-            )
-            continue
-
+        # 2. Read the file. Any error here is a real failure.
         try:
-            fmt = row["format"].strip().lower()
-
+            fmt = same_text(row["format"])
             if fmt == "pdf":
                 chunks, digest, warnings = extract_pdf(row)
-
-            elif fmt in ("html", "web"):
-                chunks, digest, warnings = extract_html(row)
-
             else:
-                raise ValueError(f"Unsupported format: {fmt!r}")
-
-            for warning in warnings:
-                report.append(
-                    f"WARNING {document_id}: {warning}"
-                )
-
-            if digest in seen_hashes:
-                raise ValueError(
-                    f"Exact duplicate of {seen_hashes[digest]}; "
-                    "review document version before indexing."
-                )
-
-            for chunk in chunks:
-                if chunk["chunk_id"] in seen_chunk_ids:
-                    raise ValueError(
-                        f"Duplicate chunk ID: {chunk['chunk_id']}"
-                    )
-
-            # Extraction alone never grants approval to index.
-            register_validation = (
-                row.get("validation_status", "").strip().lower()
-            )
-            register_approval = (
-                row.get("approval_status", "").strip().lower()
-            )
-
-            if (
-                register_validation not in ("validated", "accepted")
-                or register_approval not in ("approved", "accepted")
-            ):
-                report.append(
-                    f"NEEDS_REVIEW {document_id}: extraction completed, "
-                    "but validation_status must be 'validated' and "
-                    "approval_status must be 'approved' before indexing."
-                )
-                continue
-
-            if any(
-                chunk["validation_status"].strip().lower()
-                not in ("validated", "accepted")
-                for chunk in chunks
-            ):
-                report.append(
-                    f"NEEDS_REVIEW {document_id}: one or more chunks "
-                    "still require validation."
-                )
-                continue
-
-            if any(
-                chunk["approval_status"].strip().lower()
-                not in ("approved", "accepted")
-                for chunk in chunks
-            ):
-                report.append(
-                    f"NEEDS_REVIEW {document_id}: one or more chunks "
-                    "are not approved."
-                )
-                continue
-
-            for chunk in chunks:
-                seen_chunk_ids.add(chunk["chunk_id"])
-
-            seen_hashes[digest] = document_id
-            accepted_chunks.extend(chunks)
-
-            report.append(
-                f"ACCEPTED {document_id}: {len(chunks)} chunks, "
-                f"{row['format']}."
-            )
-
+                chunks, digest, warnings = extract_html(row)
         except Exception as exc:
-            report.append(
-                f"NEEDS_REVIEW {document_id}: {exc}"
-            )
+            note(FAILED, document_id, str(exc))
+            continue
+
+        for warning in warnings:
+            report.append(f"WARNING {document_id}: {warning}")
+
+        # 3. Checks that need the extracted text.
+        ocr_pages = sorted({
+            chunk["page"] for chunk in chunks
+            if chunk["extraction_method"] == "tesseract_ocr"
+        })
+        if ocr_pages and same_text(row["document_status"]) != "accepted_after_ocr":
+            note(NEEDS_REVIEW, document_id, (
+                f"OCR was used on page(s) {ocr_pages}. Compare the OCR text "
+                "with the PDF, then set document_status to accepted_after_ocr."
+            ))
+            continue
+
+        if digest in seen_hashes:
+            note(NEEDS_REVIEW, document_id, (
+                f"exact duplicate of {seen_hashes[digest]}; keep one version "
+                "and reject the other in the register"
+            ))
+            continue
+
+        repeated = [c["chunk_id"] for c in chunks if c["chunk_id"] in seen_chunk_ids]
+        if repeated:
+            note(FAILED, document_id, f"duplicate chunk id {repeated[0]}")
+            continue
+
+        seen_hashes[digest] = document_id
+        seen_chunk_ids.update(chunk["chunk_id"] for chunk in chunks)
+        accepted_chunks.extend(chunks)
+        note(ACCEPTED, document_id, f"{len(chunks)} chunks, {fmt}")
 
     # Write only explicitly approved and validated content.
-    temporary_file = OUTPUT_FILE.with_suffix(".jsonl.tmp")
-
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = args.output.with_suffix(".jsonl.tmp")
     write_jsonl(temporary_file, accepted_chunks)
-    temporary_file.replace(OUTPUT_FILE)
+    temporary_file.replace(args.output)
 
     report.append("")
-    report.append(f"Total registered documents: {len(rows)}")
-    report.append(f"Approved chunks written: {len(accepted_chunks)}")
-    report.append(f"Output: {OUTPUT_FILE.relative_to(ROOT)}")
     report.append(
-        "Note: scanned PDFs, uncertain tables and unresolved metadata "
-        "require manual review."
+        f"Documents: {len(rows)} | accepted {counts[ACCEPTED]} | "
+        f"skipped {counts[SKIPPED]} | needs review {counts[NEEDS_REVIEW]} | "
+        f"failed {counts[FAILED]}"
     )
+    report.append(f"Chunks written: {len(accepted_chunks)} to {args.output}")
 
-    REPORT_FILE.write_text(
-        "\n".join(report) + "\n",
-        encoding="utf-8",
-    )
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text("\n".join(report) + "\n", encoding="utf-8")
 
     print("\n".join(report))
-    print(f"\nReport saved to: {REPORT_FILE.relative_to(ROOT)}")
+    print(f"Report saved to: {args.report}")
 
     return 0 if accepted_chunks else 1
 

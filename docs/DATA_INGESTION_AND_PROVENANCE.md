@@ -40,6 +40,14 @@ Use explicit statuses:
 
 Only accepted content is indexed. The team should keep a review record for needs_review and rejected files.
 
+The ingest script enforces this gate from the source register: a document is
+indexed only when `permission_status` is indexable, `document_status` is
+`accepted` or `accepted_after_ocr`, `validation_status` is `validated`,
+`approval_status` is `approved`, and title, publisher, source URL, institution
+and category are filled in. All allowed values and a checklist per row are in
+`data/source_register/README.md`. Check the register without ingesting:
+`python scripts/ingest_documents.py --check-register`.
+
 ## Chunk metadata contract
 
 Each chunk should retain at least:

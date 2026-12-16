@@ -4,7 +4,11 @@ import pymupdf
 
 from scripts import inventory_documents as inventory
 
-OLD_HEADER = inventory.FIELDS + ["validation_status", "approval_status"]
+OLD_HEADER = (
+    inventory.BASE_FIELDS
+    + inventory.INVENTORY_FIELDS
+    + ["validation_status", "approval_status", "reviewer_notes"]
+)
 
 
 def make_pdf(path, text="Test page"):
@@ -74,10 +78,28 @@ def test_inventory_keeps_extra_columns_and_their_values(monkeypatch, tmp_path):
     assert by_id["DOC-001"]["approval_status"] == "approved"
     assert by_id["DOC-001"]["page_count"] == "1"
     assert len(by_id["DOC-001"]["sha256"]) == 64
-    # The new PDF gets a row with the same columns, left empty for review.
+    # A column the script does not know at all is kept too.
+    assert "reviewer_notes" in header
+    # The new PDF gets a row with the same columns, waiting for review.
     assert by_id["DOC-002"]["local_path"].endswith("new.pdf")
-    assert by_id["DOC-002"]["validation_status"] == ""
-    assert by_id["DOC-002"]["approval_status"] == ""
+    assert by_id["DOC-002"]["document_status"] == "needs_review"
+    assert by_id["DOC-002"]["validation_status"] == "pending_review"
+    assert by_id["DOC-002"]["approval_status"] == "pending"
+
+
+def test_inventory_adds_missing_review_columns(monkeypatch, tmp_path):
+    source_dir, register = use_temp_project(monkeypatch, tmp_path)
+    make_pdf(source_dir / "a.pdf")
+    register.parent.mkdir(parents=True)
+    with register.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file).writerow(inventory.BASE_FIELDS)
+
+    assert inventory.main() == 0
+
+    header, rows = read_register(register)
+    assert "validation_status" in header
+    assert "approval_status" in header
+    assert rows[0]["approval_status"] == "pending"
 
 
 def test_inventory_twice_gives_the_same_register(monkeypatch, tmp_path):
