@@ -546,3 +546,35 @@ def test_real_ocr_reads_a_scanned_page(monkeypatch):
 
     assert "PIN replacement" in text
     assert "200" in text
+
+
+# ---- Never overwrite a good chunk file -------------------------------------
+
+
+def test_run_with_no_accepted_document_keeps_the_old_chunk_file(tmp_path):
+    output = tmp_path / "chunks.jsonl"
+    output.write_text('{"chunk_id": "old"}\n', encoding="utf-8")
+    register = tmp_path / "register.csv"
+    write_register(register, [approved_row(permission_status="Excluded")])
+    report = tmp_path / "report.txt"
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--report", str(report),
+    ])
+
+    assert code == 1
+    assert output.read_text(encoding="utf-8") == '{"chunk_id": "old"}\n'
+    assert "was NOT changed" in report.read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_write_chunk_file_replaces_the_file_and_leaves_no_temp_file(tmp_path):
+    output = tmp_path / "chunks.jsonl"
+    output.write_text("old\n", encoding="utf-8")
+
+    ingestion.write_chunk_file(output, [{"chunk_id": "new"}])
+
+    assert json.loads(output.read_text(encoding="utf-8")) == {"chunk_id": "new"}
+    assert [path.name for path in tmp_path.iterdir()] == ["chunks.jsonl"]

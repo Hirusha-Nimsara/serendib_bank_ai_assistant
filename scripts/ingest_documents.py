@@ -128,6 +128,17 @@ def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def write_chunk_file(path: Path, chunks: list[dict[str, Any]]) -> None:
+    """Replace the chunk file in one step.
+
+    Write everything to a temporary file next to it, then rename. If the run
+    stops half-way, the old chunk file is still complete.
+    """
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    write_jsonl(temporary, chunks)
+    temporary.replace(path)
+
+
 def valid_date(value: str, field: str, document_id: str) -> str:
     value = (value or "").strip()
     if not value:
@@ -692,19 +703,22 @@ def main(argv: list[str] | None = None) -> int:
         accepted_chunks.extend(chunks)
         note(ACCEPTED, document_id, f"{len(chunks)} chunks, {fmt}")
 
-    # Write only explicitly approved and validated content.
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temporary_file = args.output.with_suffix(".jsonl.tmp")
-    write_jsonl(temporary_file, accepted_chunks)
-    temporary_file.replace(args.output)
-
     report.append("")
     report.append(
         f"Documents: {len(rows)} | accepted {counts[ACCEPTED]} | "
         f"skipped {counts[SKIPPED]} | needs review {counts[NEEDS_REVIEW]} | "
         f"failed {counts[FAILED]}"
     )
-    report.append(f"Chunks written: {len(accepted_chunks)} to {args.output}")
+
+    if accepted_chunks:
+        write_chunk_file(args.output, accepted_chunks)
+        report.append(f"Chunks written: {len(accepted_chunks)} to {args.output}")
+    else:
+        # A bad run (for example the night before the demo) must never wipe
+        # the chunks the search index was built from.
+        report.append(
+            f"No document was accepted, so {args.output} was NOT changed."
+        )
 
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text("\n".join(report) + "\n", encoding="utf-8")
