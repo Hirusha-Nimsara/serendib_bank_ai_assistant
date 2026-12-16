@@ -1,85 +1,192 @@
-
 import csv
 import hashlib
+import sys
 from pathlib import Path
 
 import pymupdf
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIR = PROJECT_ROOT / "data" / "raw" / "serendib_documents"
-OUTPUT_DIR = PROJECT_ROOT / "data" / "processed"
-OUTPUT_FILE = OUTPUT_DIR / "document_inventory.csv"
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_DIR = ROOT / "data/raw/serendib_documents"
+REGISTER = ROOT / "data/source_register/source_register.csv"
+
+BASE_FIELDS = [
+    "document_id", "institution", "publisher", "document_title",
+    "source_url", "publication_date", "effective_date", "collection_date",
+    "format", "licence_or_terms", "permission_status", "notes",
+    "local_path", "category", "document_status", "version",
+]
+
+INVENTORY_FIELDS = ["page_count", "file_size_bytes", "sha256"]
+FIELDS = BASE_FIELDS + INVENTORY_FIELDS
 
 
-def calculate_sha256(file_path):
+def sha256_file(path):
     digest = hashlib.sha256()
-
-    with file_path.open("rb") as file:
+    with path.open("rb") as file:
         for block in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(block)
-
     return digest.hexdigest()
 
 
 def main():
-    if not SOURCE_DIR.exists():
-        print(f"ERROR: Source folder not found: {SOURCE_DIR}")
-        return
+    if not SOURCE_DIR.is_dir():
+        print(f"ERROR: Source folder missing: {SOURCE_DIR}")
+        return 1
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    pdf_files = sorted(
+        path for path in SOURCE_DIR.rglob("*")
+        if path.is_file() and path.suffix.lower() == ".pdf"
+    )
 
-    pdf_files = sorted(SOURCE_DIR.rglob("*.pdf"))
+    if not pdf_files:
+        print("ERROR: No PDF documents found.")
+        return 1
+
+    if not REGISTER.is_file():
+        print(f"ERROR: Source register missing: {REGISTER}")
+        return 1
+
+    with REGISTER.open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        old_fields = reader.fieldnames or []
+
+        missing = set(BASE_FIELDS) - set(old_fields)
+        if missing:
+            print("ERROR: Source register missing columns: " +
+                  ", ".join(sorted(missing)))
+            return 1
+
+        existing_rows = list(reader)
+
+    existing = {}
+    for row in existing_rows:
+        doc_id = (row.get("document_id") or "").strip()
+        if not doc_id or doc_id in existing:
+            print(f"ERROR: Blank or duplicate document ID: {doc_id}")
+            return 1
+        existing[doc_id] = {field: row.get(field, "") or "" for field in FIELDS}
+
+    used_ids = set(existing)
+    next_number = 1
     inventory = []
+    failures = []
 
-    for pdf_path in pdf_files:
+    for path in pdf_files:
+        relative_path = path.relative_to(ROOT).as_posix()
+
         try:
-            with pymupdf.open(pdf_path) as document:
+            with pymupdf.open(path) as document:
                 page_count = len(document)
-                metadata = document.metadata or {}
-                title = metadata.get("title") or pdf_path.stem
+                title = (document.metadata or {}).get("title") or path.stem
 
-            inventory.append({
-                "document_id": f"DOC-{len(inventory) + 1:03d}",
-                "document_title": title,
-                "filename": pdf_path.name,
-                "local_path": str(pdf_path.relative_to(PROJECT_ROOT)),
-                "format": "PDF",
-                "page_count": page_count,
-                "file_size_bytes": pdf_path.stat().st_size,
-                "sha256": calculate_sha256(pdf_path),
-                "status": "Pending verification",
-            })
+            if page_count < 1:
+                raise ValueError("PDF contains no pages.")
 
-            print(f"SUCCESS: {pdf_path.name} ({page_count} pages)")
+            digest = sha256_file(path)
+
+            matching = next(
+                (
+                    row for row in existing.values()
+                    if row.get("local_path", "").replace("\\", "/")
+                    == relative_path
+                ),
+                None,
+            )
+
+            if matching:
+                row = matching.copy()
+                row["page_count"] = str(page_count)
+                row["file_size_bytes"] = str(path.stat().st_size)
+                row["sha256"] = digest
+                if not row["document_title"]:
+                    row["document_title"] = title
+            else:
+                while f"DOC-{next_number:03d}" in used_ids:
+                    next_number += 1
+
+                document_id = f"DOC-{next_number:03d}"
+                used_ids.add(document_id)
+                next_number += 1
+
+                duplicate = next(
+                    (
+                        old for old in existing.values()
+                        if old.get("sha256") == digest and digest
+                    ),
+                    None,
+                )
+
+                notes = (
+    f"Potential duplicate of {duplicate['document_id']}; "
+    "manual version review required."
+    if duplicate
+    else (
+        "Inventory generated; source and reuse rights "
+        "require verification."
+    )
+)
+
+                row = {
+                    "document_id": document_id,
+                    "institution": "",
+                    "publisher": "",
+                    "document_title": title,
+                    "source_url": "",
+                    "publication_date": "",
+                    "effective_date": "",
+                    "collection_date": "",
+                    "format": "PDF",
+                    "licence_or_terms": "Not yet verified",
+                    "permission_status": "Pending verification",
+                    "notes": notes,
+                    "local_path": relative_path,
+                    "category": "",
+                    "document_status": "Pending verification",
+                    "version": "",
+                    "page_count": str(page_count),
+                    "file_size_bytes": str(path.stat().st_size),
+                    "sha256": digest,
+                }
+
+            inventory.append(row)
+            print(f"SUCCESS: {row['document_id']} - {path.name}")
 
         except Exception as error:
-            print(f"ERROR: {pdf_path.name}: {error}")
+            failures.append(path.name)
+            print(f"ERROR: {path.name}: {error}")
 
-    fieldnames = [
-        "document_id",
-        "document_title",
-        "filename",
-        "local_path",
-        "format",
-        "page_count",
-        "file_size_bytes",
-        "sha256",
-        "status",
-    ]
+    if not inventory:
+        print("ERROR: No documents successfully inventoried.")
+        return 1
 
-    with OUTPUT_FILE.open("w", newline="", encoding="utf-8") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(inventory)
+    combined = dict(existing)
+    for row in inventory:
+        combined[row["document_id"]] = row
 
-    total_pages = sum(item["page_count"] for item in inventory)
+    temporary = REGISTER.with_suffix(".csv.tmp")
 
-    print("\n========== INVENTORY SUMMARY ==========")
-    print(f"PDF files found: {len(pdf_files)}")
-    print(f"Successfully inventoried: {len(inventory)}")
+    try:
+        with temporary.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows(combined.values())
+
+        temporary.replace(REGISTER)
+
+    except OSError as error:
+        print(f"ERROR: Could not update source register: {error}")
+        return 1
+
+    total_pages = sum(int(row["page_count"]) for row in inventory)
+
+    print("\nINVENTORY SUMMARY")
+    print(f"Documents inventoried: {len(inventory)}")
     print(f"Total pages: {total_pages}")
-    print(f"Inventory saved to: {OUTPUT_FILE}")
+    print(f"Failed documents: {len(failures)}")
+    print(f"Source register updated: {REGISTER}")
+
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
