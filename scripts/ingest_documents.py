@@ -8,6 +8,7 @@ The source register is the gate. A document is ingested only when its row has
 an indexable permission, document_status accepted (or accepted_after_ocr),
 validation_status validated, approval_status approved, and complete metadata.
 Every document gets one report line: ACCEPTED, SKIPPED, NEEDS_REVIEW or FAILED.
+The script exits with 1 when a document FAILED or when none was accepted.
 """
 
 from __future__ import annotations
@@ -957,7 +958,11 @@ def main(argv: list[str] | None = None) -> int:
     print("\n".join(report))
     print(f"Report saved to: {args.report}")
 
-    return 0 if accepted_chunks else 1
+    # Exit code 1 tells the caller that something broke. The good documents
+    # are still written above.
+    if counts[FAILED] or not accepted_chunks:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

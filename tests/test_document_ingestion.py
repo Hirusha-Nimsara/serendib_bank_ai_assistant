@@ -440,7 +440,7 @@ def test_main_writes_one_report_line_per_document(tmp_path, monkeypatch):
         "--report", str(report),
     ])
 
-    assert code == 0
+    assert code == 1  # DOC-D failed, but the chunks of DOC-A are still written
     lines = report.read_text(encoding="utf-8").splitlines()
     assert lines[0].startswith("ACCEPTED DOC-A")
     assert lines[1].startswith("SKIPPED DOC-B")
@@ -450,6 +450,27 @@ def test_main_writes_one_report_line_per_document(tmp_path, monkeypatch):
     # Only the accepted document is written, and the search loader reads it.
     chunks = load_chunks(output)
     assert {chunk.document_id for chunk in chunks} == {"DOC-A"}
+
+
+def test_blocked_rows_are_not_a_failed_run(tmp_path, monkeypatch):
+    # SKIPPED and NEEDS_REVIEW are normal: the register asked for them.
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short page
+    pdf = tmp_path / "fees.pdf"
+    make_pdf(pdf, "PIN replacement fee LKR 200 per request.")
+    register = tmp_path / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A", local_path=str(pdf)),
+        approved_row(document_id="DOC-B", permission_status="Excluded"),
+        approved_row(document_id="DOC-C", publisher=""),
+    ])
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(tmp_path / "chunks.jsonl"),
+        "--report", str(tmp_path / "report.txt"),
+    ])
+
+    assert code == 0
 
 
 @pytest.mark.parametrize(
