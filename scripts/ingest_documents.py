@@ -676,7 +676,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="text report to write")
     parser.add_argument("--check-register", action="store_true",
                         help="only list register problems; ingest nothing")
+    parser.add_argument("--preview", metavar="DOC_ID",
+                        help="print the parsed chunks of one document, even "
+                             "if it is not approved; write nothing")
     return parser.parse_args(argv)
+
+
+def preview(rows: list[dict[str, str]], document_id: str) -> int:
+    """Print what ingest would make of one document, without writing files.
+
+    S03: "Always read the parsed text before indexing." Compare this output
+    with the PDF (tables especially) before setting validation_status.
+    """
+    row = next(
+        (r for r in rows if r["document_id"].strip() == document_id), None
+    )
+    if row is None:
+        print(f"{document_id} is not in the register.")
+        return 1
+
+    try:
+        if same_text(row["format"]) == "html":
+            chunks, _, warnings = extract_html(row)
+        else:
+            chunks, _, warnings = extract_pdf(row)
+    except Exception as exc:
+        print(f"FAILED {document_id}: {exc}")
+        return 1
+
+    for warning in warnings:
+        print(f"WARNING {document_id}: {warning}")
+    for chunk in chunks:
+        where = f"page {chunk['page']}" if chunk["page"] else chunk["section"]
+        words = len(chunk["text"].split())
+        print(f"\n=== {chunk['chunk_id']} | {where} | "
+              f"{chunk['content_type']} | {words} words")
+        print(chunk["text"])
+    print(f"\n{len(chunks)} chunks. Nothing was written.")
+    return 0
 
 
 def check_register(rows: list[dict[str, str]]) -> int:
@@ -725,6 +762,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check_register:
         return check_register(rows)
+
+    if args.preview:
+        return preview(rows, args.preview)
 
     print("Serendib document ingestion")
     print(f"Register: {args.register}")

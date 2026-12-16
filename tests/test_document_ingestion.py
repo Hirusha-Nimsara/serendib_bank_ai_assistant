@@ -698,3 +698,36 @@ def test_pin_fee_question_finds_the_whole_row_after_ingest(tmp_path):
     best = next(chunk for chunk in chunks if chunk.chunk_id == best_id)
     assert "9 | PIN replacement | LKR 200" in best.text.splitlines()
     assert best.page == 2
+
+
+# ---- Preview: read the parsed text before approving ------------------------
+
+
+def test_preview_prints_chunks_of_an_unapproved_document(tmp_path, capsys):
+    pdf = tmp_path / "tariff.pdf"
+    make_fee_pdf(pdf)
+    register = tmp_path / "register.csv"
+    write_register(register, [sample_row(document_id="DOC-006", local_path=str(pdf))])
+    output = tmp_path / "chunks.jsonl"
+
+    code = ingestion.main([
+        "--register", str(register), "--output", str(output),
+        "--preview", "DOC-006",
+    ])
+
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "=== DOC-006-p1-c002 | page 1 | table" in printed
+    assert "9 | PIN replacement | LKR 200" in printed
+    assert "Nothing was written." in printed
+    assert not output.exists()
+
+
+def test_preview_of_an_unknown_document_says_so(tmp_path, capsys):
+    register = tmp_path / "register.csv"
+    write_register(register, [sample_row()])
+
+    code = ingestion.main(["--register", str(register), "--preview", "DOC-999"])
+
+    assert code == 1
+    assert "DOC-999 is not in the register." in capsys.readouterr().out
