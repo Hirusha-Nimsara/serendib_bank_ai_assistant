@@ -56,6 +56,10 @@ MIN_LAST_WORDS = 60
 # A table piece holds whole rows only, up to about this many words.
 TABLE_MAX_WORDS = 150
 
+# Old Sinhala fonts (FMAbhaya, DL-Manel ...) draw Sinhala letters but store
+# English letters and signs, so their text reads like "ldâm;a .dia;=".
+OLD_SINHALA_FONTS = ("FM", "DL-")
+
 REQUIRED_REGISTER_FIELDS = {
     "document_id",
     "institution",
@@ -525,6 +529,34 @@ def ocr_page(page: Any) -> str:
     return clean_text(pytesseract.image_to_string(image, lang="eng"))
 
 
+def remove_old_font_text(page: Any) -> bool:
+    """Remove old-font Sinhala text from a page. True if there was any.
+
+    Only the page in memory changes, never the PDF file. It runs before
+    reading text and tables, so both are clean.
+    """
+    found = False
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):  # a picture block has no lines
+            for span in line["spans"]:
+                if span["font"].startswith(OLD_SINHALA_FONTS):
+                    # Mark a thin strip through the middle of the words: the
+                    # full box can touch English words on the next line.
+                    x0, y0, x1, y1 = span["bbox"]
+                    middle = (y0 + y1) / 2
+                    strip = fitz.Rect(x0, middle - 0.5, x1, middle + 0.5)
+                    page.add_redact_annot(strip, fill=False)
+                    found = True
+
+    if found:
+        # Remove the marked text only; keep pictures and table lines.
+        page.apply_redactions(
+            images=fitz.PDF_REDACT_IMAGE_NONE,
+            graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+        )
+    return found
+
+
 def extract_pdf(
     row: dict[str, str],
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
@@ -554,6 +586,10 @@ def extract_pdf(
 
             page_number = page_index + 1
             chunk_number = 0  # chunk ids restart on every page
+            if remove_old_font_text(page):
+                warnings.append(
+                    f"Page {page_number}: old-font Sinhala text skipped."
+                )
             text = clean_text(page.get_text("text"))
 
             extraction_method = "native_text"

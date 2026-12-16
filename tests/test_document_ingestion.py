@@ -804,3 +804,87 @@ def test_every_piece_repeats_the_title_and_the_column_names():
         lines = ingestion.clean_lines(piece).splitlines()  # as make_chunk does
         assert lines[0] == "| | People's Bank Fee Structure (Rs) | |"
         assert lines[1] == "No. | Type of Charge | Platinum | Gold | Classic"
+
+
+# ---- Old-font Sinhala (review Should fix 5) --------------------------------
+
+OLD_SINHALA = "fmdÿ fl%äÜ ldâm;a .dia;="
+
+
+def insert_old_font_text(document, page, point, text, font_name="FMAbhaya"):
+    """Write text in a font that the PDF calls FMAbhaya (or another name)."""
+    xref = page.insert_font(fontname=font_name, fontbuffer=pymupdf.Font("cour").buffer)
+    page.insert_text(point, text, fontname=font_name)
+    document.xref_set_key(xref, "BaseFont", f"/{font_name}")
+    descendant = document.xref_get_key(xref, "DescendantFonts")[1]
+    font_xref = int(descendant.strip("[]").split()[0])
+    document.xref_set_key(font_xref, "BaseFont", f"/{font_name}")
+
+
+def extract_made_pdf(path, monkeypatch):
+    monkeypatch.setattr(ingestion, "find_pdf", lambda row: path)
+    return ingestion.extract_pdf(sample_row())
+
+
+@pytest.mark.parametrize("font_name", ["FMAbhaya", "DL-Manel"])
+def test_old_font_sinhala_is_skipped_and_english_is_kept(
+    tmp_path, monkeypatch, font_name
+):
+    pdf = tmp_path / "gazette.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        insert_old_font_text(document, page, (72, 72), OLD_SINHALA, font_name)
+        page.insert_text((72, 84), "Gazette of 09.08.2023 for all banks.")
+        document.save(pdf)
+
+    # The garbage really is in the PDF, so this test cannot pass by accident.
+    with pymupdf.open(pdf) as document:
+        assert "ldâm;a" in document[0].get_text()
+
+    chunks, _, warnings = extract_made_pdf(pdf, monkeypatch)
+
+    assert [c["text"] for c in chunks] == ["Gazette of 09.08.2023 for all banks."]
+    assert warnings == ["Page 1: old-font Sinhala text skipped."]
+
+
+def test_old_font_sinhala_in_a_table_cell_does_not_remove_the_row(
+    tmp_path, monkeypatch
+):
+    pdf = tmp_path / "tariff.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        draw_table(page, 80, fee_rows())
+        # Same cell as "PIN replacement" (row 9), to the right of the words.
+        insert_old_font_text(document, page, (210, 274), "fmdÿ .dia;=")
+        document.save(pdf)
+
+    chunks, _, warnings = extract_made_pdf(pdf, monkeypatch)
+
+    tables = [c for c in chunks if c["content_type"] == "table"]
+    assert len(tables) == 1
+    assert "9 | PIN replacement | LKR 200" in tables[0]["text"].splitlines()
+    assert warnings == ["Page 1: old-font Sinhala text skipped."]
+
+
+def test_page_with_only_old_font_sinhala_is_not_indexed(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")
+    pdf = tmp_path / "sinhala.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page()
+        insert_old_font_text(document, page, (72, 72), OLD_SINHALA)
+        document.new_page().insert_text((72, 72), "English page.")
+        document.save(pdf)
+
+    chunks, _, warnings = extract_made_pdf(pdf, monkeypatch)
+
+    assert [(c["page"], c["text"]) for c in chunks] == [(2, "English page.")]
+    assert warnings[0] == "Page 1: old-font Sinhala text skipped."
+
+
+def test_normal_fonts_give_no_old_font_warning(tmp_path, monkeypatch):
+    pdf = tmp_path / "tariff.pdf"
+    make_fee_pdf(pdf)
+
+    _, _, warnings = extract_made_pdf(pdf, monkeypatch)
+
+    assert warnings == []
