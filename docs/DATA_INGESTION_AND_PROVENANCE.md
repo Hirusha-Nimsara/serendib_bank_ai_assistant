@@ -27,6 +27,7 @@ CBSL, Commercial Bank and People's Bank material is reference material from thos
 7. Table validation: preserve table row/column relationships. For banking fees and rate tables, compare extracted values and headings with the original page. Flag uncertain rows for manual review; never silently guess a number.
 8. Metadata normalization: normalize dates, currencies, units, institution names and document identifiers while preserving the original text and values.
 9. Chunking: split by logical headings/sections with a tested size and overlap. Keep short fee tables and their headings together where possible. Store chunk IDs and exact page/section provenance.
+   What the ingest script does now: text is cut into 150-word windows with a 30-word overlap, and a last piece under 60 words is joined to the one before (S03 Step 2, Lab 7 Part 1). Each table is its own chunk with its header row, one row per line, and a long table is split only between rows (Lab 8 Part 4). Chunk IDs are counted per page (`DOC-012-p3-c001`). Web pages are read from the saved copy in `local_path`, never fetched live, with paragraphs grouped under their heading and web tables kept.
 10. Approval gate: only validated and approved content enters BM25, dense/vector indexes and the knowledge graph. Quarantined content must not be searchable by the assistant.
 11. Index/version management: record the source corpus version used to build each index; rebuild or invalidate indexes and caches when approved content changes.
 

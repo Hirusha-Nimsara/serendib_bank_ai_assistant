@@ -39,9 +39,29 @@ def test_split_words_creates_chunks_with_overlap():
 
     chunks = ingestion.split_words(text)
 
-    assert len(chunks) > 1
-    assert len(chunks[0].split()) == 160
-    assert chunks[0].split()[-35:] == chunks[1].split()[:35]
+    assert len(chunks[0].split()) == ingestion.MAX_WORDS == 150
+    overlap = ingestion.OVERLAP_WORDS
+    assert chunks[0].split()[-overlap:] == chunks[1].split()[:overlap]
+
+
+@pytest.mark.parametrize("count", [1, 59, 60, 150, 151, 200, 209, 210, 300, 777])
+def test_split_words_has_no_tiny_last_piece_and_keeps_every_word(count):
+    words = [f"w{i}" for i in range(count)]
+
+    chunks = ingestion.split_words(" ".join(words))
+
+    sizes = [len(chunk.split()) for chunk in chunks]
+    assert max(sizes) < 180
+    if len(chunks) > 1:
+        assert min(sizes) >= ingestion.MIN_LAST_WORDS
+    # The last chunk always ends with the last word, so nothing is lost.
+    assert chunks[-1].split()[-1] == words[-1]
+
+
+def test_split_words_joins_a_short_last_piece():
+    text = " ".join(f"w{i}" for i in range(160))
+
+    assert ingestion.split_words(text) == [text]
 
 
 def test_split_words_handles_empty_text():
@@ -171,59 +191,80 @@ def test_extract_pdf_reports_table_extraction_failure(
     assert any("table extraction failed" in warning for warning in warnings)
 
 
-def test_extract_html_creates_chunks(monkeypatch):
-    class FakeResponse:
-        content = (
-            b"<html><body><h1>Banking</h1>"
-            b"<p>Sample HTML content.</p></body></html>"
+SAVED_PAGE = """<html><head><title>Card fees</title></head><body>
+<nav>Home | About | Contact</nav>
+<main>
+  <h2>Fees</h2>
+  <p>The annual fee is charged once a year.</p>
+  <p>A late payment fee is charged when the minimum is not paid.</p>
+  <ul><li>Fees are in LKR.<ul><li>Taxes are extra.</li></ul></li></ul>
+  <table>
+    <tr><th>Service</th><th>Fee</th></tr>
+    <tr><td>PIN replacement</td><td>LKR 200</td></tr>
+  </table>
+  <h2>Card limits</h2>
+  <p>The credit limit depends on income.</p>
+</main>
+<footer>Copyright</footer>
+</body></html>"""
+
+
+def saved_page_row(tmp_path, html=SAVED_PAGE, name="page.html"):
+    path = tmp_path / name
+    path.write_text(html, encoding="utf-8")
+    return sample_row(format="html", local_path=str(path))
+
+
+def test_extract_html_reads_the_saved_page_grouped_by_heading(tmp_path):
+    chunks, digest, warnings = ingestion.extract_html(saved_page_row(tmp_path))
+
+    by_section = {}
+    for chunk in chunks:
+        by_section.setdefault((chunk["section"], chunk["content_type"]), []).append(
+            chunk["text"]
         )
-        text = content.decode("utf-8")
-        headers = {"Content-Type": "text/html"}
-
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(
-        ingestion.SESSION,
-        "get",
-        lambda *args, **kwargs: FakeResponse(),
-    )
-
-    chunks, digest, warnings = ingestion.extract_html(
-        sample_row(
-            format="html",
-            source_url="https://example.com/banking",
-        )
-    )
-
-    assert chunks
+    fees_text = by_section[("Fees", "text")]
+    assert len(fees_text) == 1  # three short paragraphs, one chunk
+    assert "annual fee" in fees_text[0] and "late payment" in fees_text[0]
+    assert fees_text[0].count("Taxes are extra.") == 1  # nested list item once
+    assert "PIN replacement" not in fees_text[0]  # table text is not repeated
+    assert by_section[("Fees", "table")] == [
+        "Service | Fee\nPIN replacement | LKR 200"
+    ]
+    assert by_section[("Card limits", "text")] == [
+        "The credit limit depends on income."
+    ]
+    assert all("Home | About" not in chunk["text"] for chunk in chunks)
     assert chunks[0]["format"] == "html"
-    assert len(digest) == 64
-    assert isinstance(warnings, list)
+    assert digest == ingestion.sha256_bytes(SAVED_PAGE.encode("utf-8"))
+    assert warnings == []
 
 
-def test_extract_html_rejects_non_html_content(monkeypatch):
-    class FakeResponse:
-        content = b"PDF content"
-        text = "PDF content"
-        headers = {"Content-Type": "application/pdf"}
+def test_extract_html_needs_a_saved_html_file(tmp_path):
+    with pytest.raises(ValueError, match="set local_path"):
+        ingestion.extract_html(sample_row(format="html", local_path=""))
 
-        def raise_for_status(self):
-            pass
+    with pytest.raises(ValueError, match="saved .html file"):
+        ingestion.extract_html(saved_page_row(tmp_path, name="page.pdf"))
 
-    monkeypatch.setattr(
-        ingestion.SESSION,
-        "get",
-        lambda *args, **kwargs: FakeResponse(),
-    )
 
-    with pytest.raises(ValueError, match="Expected HTML"):
-        ingestion.extract_html(
-            sample_row(
-                format="html",
-                source_url="https://example.com/document",
-            )
-        )
+def test_pdf_chunk_ids_restart_on_every_page(tmp_path, monkeypatch):
+    pdf = tmp_path / "two_pages.pdf"
+    long_text = " ".join(f"word{i}" for i in range(400))
+    with pymupdf.open() as document:
+        for _ in range(2):
+            page = document.new_page()
+            page.insert_textbox(pymupdf.Rect(36, 36, 576, 800), long_text,
+                                fontsize=7)
+        document.save(pdf)
+    monkeypatch.setattr(ingestion, "find_pdf", lambda row: pdf)
+
+    chunks, _, _ = ingestion.extract_pdf(sample_row())
+
+    ids = [chunk["chunk_id"] for chunk in chunks]
+    assert ids[0] == "DOC-TEST-001-p1-c001"
+    assert "DOC-TEST-001-p2-c001" in ids
+    assert len(ids) == len(set(ids))
 
 
 def test_sha256_duplicate_detection():

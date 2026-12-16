@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf
-import requests
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -45,11 +44,17 @@ OUTPUT_DIR = ROOT / "data/processed"
 OUTPUT_FILE = OUTPUT_DIR / "chunks.jsonl"
 REPORT_FILE = OUTPUT_DIR / "ingestion_report.txt"
 
-MAX_WORDS = 160
-OVERLAP_WORDS = 35
+# S03 Step 2 and Lab 7 Part 1 (make_chunks): fixed word windows with overlap.
+# A window has 150 words and the next one starts 120 words later, so two
+# neighbours share 30 words. A last piece under 60 words is joined to the one
+# before it, so every chunk has about 120-180 words (a joined one is < 180).
+# The title is put in front of every chunk at search time: bm25.py and
+# dense.py both use "title + text", so the stored text stays clean to cite.
+MAX_WORDS = 150
+OVERLAP_WORDS = 30
+MIN_LAST_WORDS = 60
 # A table piece holds whole rows only, up to about this many words.
 TABLE_MAX_WORDS = 150
-TIMEOUT = 25
 
 REQUIRED_REGISTER_FIELDS = {
     "document_id",
@@ -97,12 +102,6 @@ ACCEPTED = "ACCEPTED"          # chunks written
 SKIPPED = "SKIPPED"            # the register says: do not use this document
 NEEDS_REVIEW = "NEEDS_REVIEW"  # a person must check or fill something first
 FAILED = "FAILED"              # the code tried and something broke
-
-SESSION = requests.Session()
-SESSION.headers.update({
-    "User-Agent": "SerendibBankAcademicResearch/1.0 (document ingestion)"
-})
-
 
 def clean_text(value: str) -> str:
     """Normalize Unicode and remove excessive whitespace."""
@@ -283,6 +282,21 @@ def gate(row: dict[str, str]) -> tuple[str, str]:
     return "", ""
 
 
+def find_html(row: dict[str, str]) -> Path:
+    """The saved copy of a web page (local_path). We never fetch it live: a
+    live page can change or block us, and then two runs would differ."""
+    local_path = row.get("local_path", "").strip()
+    if not local_path:
+        raise ValueError("Save the web page as .html and set local_path.")
+
+    path = (ROOT / local_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Registered local_path not found: {path}")
+    if path.suffix.lower() not in (".html", ".htm"):
+        raise ValueError(f"Expected a saved .html file, got {path.name}")
+    return path
+
+
 def find_pdf(row: dict[str, str]) -> Path:
     """Find a registered PDF using its explicit local_path or title."""
     local_path = row.get("local_path", "").strip()
@@ -315,24 +329,24 @@ def find_pdf(row: dict[str, str]) -> Path:
 
 
 def split_words(text: str) -> list[str]:
+    """Cut text into windows of MAX_WORDS words with OVERLAP_WORDS overlap.
+
+    If the last window adds fewer than MIN_LAST_WORDS words, it is joined to
+    the window before it instead of becoming a tiny chunk of its own.
+    """
     words = text.split()
+    step = MAX_WORDS - OVERLAP_WORDS
 
-    if not words:
-        return []
+    starts = [0]
+    while starts[-1] + MAX_WORDS < len(words):
+        starts.append(starts[-1] + step)
 
-    chunks = []
-    start = 0
+    pieces = [words[start:start + MAX_WORDS] for start in starts]
+    if len(pieces) > 1 and len(pieces[-1]) < MIN_LAST_WORDS:
+        pieces.pop()
+        pieces[-1] = words[starts[-2]:]
 
-    while start < len(words):
-        end = min(start + MAX_WORDS, len(words))
-        chunks.append(" ".join(words[start:end]))
-
-        if end == len(words):
-            break
-
-        start = end - OVERLAP_WORDS
-
-    return chunks
+    return [" ".join(piece) for piece in pieces if piece]
 
 
 def make_chunk(
@@ -348,6 +362,8 @@ def make_chunk(
     content_type: str = "text",
 ) -> dict[str, Any]:
 
+    # Counted per page (DOC-012-p3-c001), so new text on page 1 never
+    # renumbers the chunks of page 3.
     document_id = row["document_id"].strip()
     location = f"p{page}" if page else "web"
     chunk_id = f"{document_id}-{location}-c{chunk_number:03d}"
@@ -532,12 +548,12 @@ def extract_pdf(
             raise ValueError("PDF contains no pages.")
 
         result = []
-        chunk_number = 0
         warnings = []
 
         for page_index, page in enumerate(document):
 
             page_number = page_index + 1
+            chunk_number = 0  # chunk ids restart on every page
             text = clean_text(page.get_text("text"))
 
             extraction_method = "native_text"
@@ -610,24 +626,26 @@ def extract_pdf(
         return result, digest, warnings
 
 
+def html_table_rows(table: Any) -> list[list[str]]:
+    """The cells of an HTML <table>, row by row, without empty rows."""
+    rows = []
+    for tr in table.find_all("tr"):
+        cells = [
+            clean_text(cell.get_text(" ", strip=True)).replace("|", "/")
+            for cell in tr.find_all(["th", "td"])
+        ]
+        if any(cells):
+            rows.append(cells)
+    return rows
+
+
 def extract_html(
     row: dict[str, str],
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
-
-    url = row["source_url"].strip()
-
-    if not url.startswith(("https://", "http://")):
-        raise ValueError("HTML source URL must use HTTP or HTTPS.")
-
-    response = SESSION.get(url, timeout=TIMEOUT)
-    response.raise_for_status()
-
-    if "text/html" not in response.headers.get(
-        "Content-Type", ""
-    ).lower():
-        raise ValueError("Expected HTML content.")
-
-    soup = BeautifulSoup(response.text, "html.parser")
+    """Read a saved web page: text grouped under its headings, plus tables."""
+    path = find_html(row)
+    content = path.read_bytes()
+    soup = BeautifulSoup(content, "html.parser")
 
     for element in soup(
         ["script", "style", "nav", "footer", "header", "noscript", "form"]
@@ -636,46 +654,52 @@ def extract_html(
 
     main = soup.find("main") or soup.find("article") or soup.body or soup
 
-    result = []
-    chunk_number = 0
-    warnings = []
+    # (section heading, text of all its paragraphs) or (heading, table rows)
+    sections: list[tuple[str, list[str]]] = []
+    tables: list[tuple[str, list[list[str]]]] = []
+    heading = clean_text(soup.title.get_text(" ")) if soup.title else ""
+    paragraphs: list[str] = []
 
-    current_heading = (
-        clean_text(soup.title.get_text(" "))
-        if soup.title
-        else ""
-    )
+    for element in main.find_all(["h1", "h2", "h3", "h4", "p", "li", "table"]):
+        # Text inside a table or a nested list item is read with its parent.
+        if element.name != "table" and element.find_parent(["table", "li"]):
+            continue
 
-    for element in main.find_all(["h1", "h2", "h3", "p", "li"]):
+        if element.name == "table":
+            tables.append((heading, html_table_rows(element)))
+            continue
 
         text = clean_text(element.get_text(" ", strip=True))
-
         if not text:
             continue
 
-        if element.name in ("h1", "h2", "h3"):
-            current_heading = text
-            continue
+        if element.name in ("h1", "h2", "h3", "h4"):
+            sections.append((heading, paragraphs))
+            heading, paragraphs = text, []
+        else:
+            paragraphs.append(text)
+    sections.append((heading, paragraphs))
 
-        for piece in split_words(text):
+    result = []
+    chunk_number = 0
+    for section, texts in sections:
+        # Short paragraphs under one heading are joined before cutting, so a
+        # page with many small <p> gives a few full chunks, not many tiny ones.
+        for piece in split_words(" ".join(texts)):
             chunk_number += 1
+            result.append(make_chunk(row, piece, chunk_number, section=section,
+                                     source_format="html"))
 
-            result.append(
-                make_chunk(
-                    row,
-                    piece,
-                    chunk_number,
-                    section=current_heading,
-                    source_format="html",
-                )
-            )
+    for section, rows in tables:
+        for piece in table_pieces(rows):
+            chunk_number += 1
+            result.append(make_chunk(row, piece, chunk_number, section=section,
+                                     source_format="html", content_type="table"))
 
     if not result:
         raise ValueError("No usable text found in HTML page.")
 
-    digest = hashlib.sha256(response.content).hexdigest()
-
-    return result, digest, warnings
+    return result, sha256_bytes(content), []
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
