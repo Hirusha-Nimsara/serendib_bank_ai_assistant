@@ -90,10 +90,12 @@ VALIDATION_VALUES = ("pending_review", "validated", "needs_review")
 APPROVAL_VALUES = ("pending", "approved", "rejected")
 FORMAT_VALUES = ("pdf", "html")
 
-# Only these permission values may be indexed. Team decision still open:
-# to allow public "Reference only" documents for the academic demo, add
-# "Reference only" here after the lecturer agrees.
-INDEXABLE_PERMISSIONS = ("Reuse permitted",)
+# Only these permission values may be indexed.
+# Team decision 17 Dec 2026: public bank/CBSL documents may be indexed for the
+# academic demo (lecturer asked for real-world data); to be confirmed with the
+# lecturer at the 18 Dec demo. Files stay private, answers always cite the
+# source.
+INDEXABLE_PERMISSIONS = ("Reuse permitted", "Reference only")
 ACCEPTED_DOCUMENT_STATUSES = ("accepted", "accepted_after_ocr")
 
 # The search loader refuses a chunk with an empty title, publisher or URL,

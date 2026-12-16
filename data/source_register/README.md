@@ -46,7 +46,7 @@ without ingesting anything.
 
 | Column | Allowed values | Notes |
 | --- | --- | --- |
-| `permission_status` | `Pending verification`, `Reuse permitted`, `Permission required`, `Reference only`, `Excluded` | Only `Reuse permitted` is indexed for now (team decision on `Reference only` is open). |
+| `permission_status` | `Pending verification`, `Reuse permitted`, `Permission required`, `Reference only`, `Excluded` | Only `Reuse permitted` and `Reference only` are indexed (team decision 17 Dec 2026, to be confirmed with the lecturer at the 18 Dec demo). |
 | `document_status` | `accepted`, `accepted_after_ocr`, `needs_review`, `rejected` | `accepted_after_ocr` only after the OCR text was compared with the PDF. |
 | `validation_status` | `pending_review`, `validated`, `needs_review` | `validated` = someone read the parsed text and it matches the PDF. |
 | `approval_status` | `pending`, `approved`, `rejected` | `approved` = the team agrees this document may be used. |

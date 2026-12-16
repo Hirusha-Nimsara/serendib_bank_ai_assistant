@@ -389,10 +389,18 @@ def test_gate_lets_an_approved_row_through(status):
     assert ingestion.gate(approved_row(document_status=status)) == ("", "")
 
 
+@pytest.mark.parametrize("permission", ["Reuse permitted", "Reference only"])
+def test_gate_allows_the_permissions_the_team_agreed(permission):
+    # Team decision 17 Dec 2026: "Reference only" may be indexed for the demo.
+    assert ingestion.gate(approved_row(permission_status=permission)) == ("", "")
+
+
 @pytest.mark.parametrize(
     ("overrides", "label"),
     [
-        ({"permission_status": "Reference only"}, ingestion.SKIPPED),
+        ({"permission_status": "Permission required"}, ingestion.SKIPPED),
+        ({"permission_status": "Excluded"}, ingestion.SKIPPED),
+        ({"permission_status": ""}, ingestion.SKIPPED),
         ({"permission_status": "Pending verification"}, ingestion.SKIPPED),
         ({"document_status": "rejected"}, ingestion.SKIPPED),
         ({"approval_status": "rejected"}, ingestion.SKIPPED),
@@ -416,7 +424,7 @@ def test_main_writes_one_report_line_per_document(tmp_path):
     register = tmp_path / "register.csv"
     write_register(register, [
         approved_row(document_id="DOC-A", local_path=str(pdf)),
-        approved_row(document_id="DOC-B", permission_status="Reference only"),
+        approved_row(document_id="DOC-B", permission_status="Permission required"),
         approved_row(document_id="DOC-C", publisher=""),
         approved_row(
             document_id="DOC-D", local_path=str(tmp_path / "missing.pdf")
