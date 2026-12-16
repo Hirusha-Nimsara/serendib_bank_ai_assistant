@@ -7,7 +7,11 @@ import pymupdf
 import pytest
 
 from scripts import ingest_documents as ingestion
-from serendib_assistant.retrieval.chunks import check_chunks, load_chunks
+from serendib_assistant.retrieval.chunks import (
+    check_chunks,
+    chunk_from_dict,
+    load_chunks,
+)
 
 
 def sample_row(**overrides):
@@ -888,3 +892,65 @@ def test_normal_fonts_give_no_old_font_warning(tmp_path, monkeypatch):
     _, _, warnings = extract_made_pdf(pdf, monkeypatch)
 
     assert warnings == []
+
+
+# ---- Full run of main() ----------------------------------------------------
+
+
+def run_main_on_pdf_and_web_page(folder, monkeypatch, output_name="chunks.jsonl"):
+    """Ingest one PDF (text, blank page, fee table) and one saved web page."""
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # blank page
+    pdf = folder / "tariff.pdf"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Credit card tariff for 2026.")
+        document.new_page()
+        draw_table(document.new_page(), 80, fee_rows())
+        document.save(pdf)
+    web_page = folder / "page.html"
+    web_page.write_text(SAVED_PAGE, encoding="utf-8")
+
+    register = folder / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A", local_path=str(pdf),
+                     publication_date="2026-06-01"),
+        approved_row(document_id="DOC-B", local_path=str(web_page), format="html"),
+    ])
+    output = folder / output_name
+    report = folder / "report.txt"
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--report", str(report),
+    ])
+    assert code == 0
+    return output, report.read_text(encoding="utf-8")
+
+
+def test_full_run_gives_chunks_the_search_accepts(tmp_path, monkeypatch):
+    output, report = run_main_on_pdf_and_web_page(tmp_path, monkeypatch)
+    lines = output.read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in lines]
+
+    for record in records:
+        chunk = chunk_from_dict(record)  # raises an error if a field is wrong
+        # The search reads the same values that the pipeline wrote.
+        for field in ("chunk_id", "document_id", "text", "title", "publisher",
+                      "source_url", "institution", "page", "section", "category"):
+            assert getattr(chunk, field) == record[field]
+
+    # The blank page 2 is reported, and it does not stop pages 1 and 3.
+    assert "WARNING DOC-A: Page 2: no text" in report
+    pdf_pages = [r["page"] for r in records if r["document_id"] == "DOC-A"]
+    assert pdf_pages == [1, 3]
+    assert any(r["document_id"] == "DOC-B" for r in records)
+
+    table = next(r for r in records if r["page"] == 3)
+    assert table["content_type"] == "table"
+    assert "9 | PIN replacement | LKR 200" in table["text"].splitlines()
+
+
+def test_two_runs_write_exactly_the_same_file(tmp_path, monkeypatch):
+    first, _ = run_main_on_pdf_and_web_page(tmp_path, monkeypatch, "first.jsonl")
+    second, _ = run_main_on_pdf_and_web_page(tmp_path, monkeypatch, "second.jsonl")
+
+    assert first.read_bytes() == second.read_bytes()
