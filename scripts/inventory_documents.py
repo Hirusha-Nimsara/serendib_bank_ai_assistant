@@ -16,8 +16,24 @@ BASE_FIELDS = [
     "local_path", "category", "document_status", "version",
 ]
 
+# Review columns filled by hand. The inventory adds them if they are missing.
+REVIEW_FIELDS = ["validation_status", "approval_status"]
 INVENTORY_FIELDS = ["page_count", "file_size_bytes", "sha256"]
-FIELDS = BASE_FIELDS + INVENTORY_FIELDS
+FIELDS = BASE_FIELDS + REVIEW_FIELDS + INVENTORY_FIELDS
+
+
+def register_fields(old_fields):
+    """Return the columns to write back to the register.
+
+    Every column already in the file is kept, in the same order, even one
+    this script does not know (for example validation_status). Columns the
+    script needs but the file does not have yet are added at the end.
+    """
+    fields = [field for field in old_fields if field]
+    for field in FIELDS:
+        if field not in fields:
+            fields.append(field)
+    return fields
 
 
 def sha256_file(path):
@@ -58,13 +74,14 @@ def main():
 
         existing_rows = list(reader)
 
+    fields = register_fields(old_fields)
     existing = {}
     for row in existing_rows:
         doc_id = (row.get("document_id") or "").strip()
         if not doc_id or doc_id in existing:
             print(f"ERROR: Blank or duplicate document ID: {doc_id}")
             return 1
-        existing[doc_id] = {field: row.get(field, "") or "" for field in FIELDS}
+        existing[doc_id] = {field: row.get(field, "") or "" for field in fields}
 
     used_ids = set(existing)
     next_number = 1
@@ -116,17 +133,21 @@ def main():
                     None,
                 )
 
-                notes = (
-    f"Potential duplicate of {duplicate['document_id']}; "
-    "manual version review required."
-    if duplicate
-    else (
-        "Inventory generated; source and reuse rights "
-        "require verification."
-    )
-)
+                if duplicate:
+                    notes = (
+                        f"Potential duplicate of {duplicate['document_id']}; "
+                        "manual version review required."
+                    )
+                else:
+                    notes = (
+                        "Inventory generated; source and reuse rights "
+                        "require verification."
+                    )
 
-                row = {
+                # Start with every register column empty, so a new row has
+                # the same columns as the old rows.
+                row = {field: "" for field in fields}
+                row.update({
                     "document_id": document_id,
                     "institution": "",
                     "publisher": "",
@@ -141,12 +162,14 @@ def main():
                     "notes": notes,
                     "local_path": relative_path,
                     "category": "",
-                    "document_status": "Pending verification",
+                    "document_status": "needs_review",
+                    "validation_status": "pending_review",
+                    "approval_status": "pending",
                     "version": "",
                     "page_count": str(page_count),
                     "file_size_bytes": str(path.stat().st_size),
                     "sha256": digest,
-                }
+                })
 
             inventory.append(row)
             print(f"SUCCESS: {row['document_id']} - {path.name}")
@@ -166,8 +189,12 @@ def main():
     temporary = REGISTER.with_suffix(".csv.tmp")
 
     try:
-        with temporary.open("w", encoding="utf-8", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=FIELDS)
+        # Same format as the committed file (UTF-8 with BOM, "\n" line ends),
+        # so git diff shows only the values that really changed.
+        with temporary.open("w", encoding="utf-8-sig", newline="") as file:
+            writer = csv.DictWriter(
+                file, fieldnames=fields, restval="", lineterminator="\n"
+            )
             writer.writeheader()
             writer.writerows(combined.values())
 

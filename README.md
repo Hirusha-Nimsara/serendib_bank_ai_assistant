@@ -160,7 +160,32 @@ The charter is the short project proposal. Detailed implementation plans are kep
 
 **Important:** these documents distinguish existing repository components from planned work. A design description is not evidence that the feature is implemented, integrated or secure. Update the traceability matrix only after implementation and reproducible tests.
 
-## 11. Run the Streamlit interface
+## 11. Build the chunk file (data pipeline)
+
+The real documents are not in git. Put them in `data/raw/serendib_documents/`
+(the paths are in `data/source_register/source_register.csv`).
+
+**Tesseract (only needed for scanned PDF pages).** `pip install -r requirements.txt`
+installs `pytesseract`, but the Tesseract program itself is installed separately:
+
+| System | Install | Then |
+| --- | --- | --- |
+| Linux (Ubuntu) | `sudo apt install tesseract-ocr` | nothing, it is on the PATH |
+| Windows | UB Mannheim installer: https://github.com/UB-Mannheim/tesseract/wiki | set `TESSERACT_CMD` in `.env` to the full path of `tesseract.exe` |
+| macOS | `brew install tesseract` | nothing, it is on the PATH |
+
+Check it with `tesseract --version`. Without Tesseract the pipeline still runs:
+scanned pages are skipped with a warning in the report.
+
+Run from the repository root:
+
+1. `python scripts/inventory_documents.py`: adds new files to the register (pages, size, SHA-256).
+2. Fill in the register by hand (see `data/source_register/README.md`), then
+   `python scripts/ingest_documents.py --check-register` until the demo rows are READY.
+3. `python scripts/ingest_documents.py`: writes `data/processed/chunks.jsonl` and a report.
+4. `python scripts/build_index.py`: builds the search index from the chunks.
+
+## 12. Run the Streamlit interface
 
 The web page is in `ui/streamlit_app.py`. It sends the question to the FastAPI backend and shows the answer, the sources and the tool calls. It does not call the language model itself.
 
