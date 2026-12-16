@@ -418,7 +418,8 @@ def test_gate_blocks_rows_that_are_not_ready(overrides, label):
     assert reason
 
 
-def test_main_writes_one_report_line_per_document(tmp_path):
+def test_main_writes_one_report_line_per_document(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short page
     pdf = tmp_path / "fees.pdf"
     make_pdf(pdf, "PIN replacement fee LKR 200 per request.")
     register = tmp_path / "register.csv"
@@ -562,6 +563,67 @@ def test_scanned_page_is_read_with_ocr_and_marked(tmp_path, monkeypatch):
     assert chunks[0]["extraction_method"] == "tesseract_ocr"
     assert chunks[1]["extraction_method"] == "native_text"
     assert any("read with OCR" in warning for warning in warnings)
+
+
+def words(count, name="w"):
+    return " ".join(f"{name}{i}" for i in range(count))
+
+
+def test_scanned_page_with_a_small_text_layer_is_read_with_ocr(
+    tmp_path, monkeypatch
+):
+    # A scan often has a few real words on it, like a footer or a page number.
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, ["Page 1 of 9"], lambda page: words(40, "scan")
+    )
+
+    assert [c["text"] for c in chunks] == [words(40, "scan")]
+    assert chunks[0]["extraction_method"] == "tesseract_ocr"
+    assert warnings == ["Page 1: read with OCR; compare it with the PDF."]
+
+
+@pytest.mark.parametrize(("ocr_count", "method"), [
+    (23, "native_text"),     # 19 words more: not clearly better
+    (24, "tesseract_ocr"),   # 20 words more
+])
+def test_ocr_must_find_at_least_20_more_words(
+    tmp_path, monkeypatch, ocr_count, method
+):
+    chunks, _, _ = extract_with_fake_ocr(
+        tmp_path, monkeypatch, [words(4)], lambda page: words(ocr_count, "scan")
+    )
+
+    assert chunks[0]["extraction_method"] == method
+
+
+@pytest.mark.parametrize(("count", "ocr_runs"), [(19, 1), (20, 0)])
+def test_ocr_runs_only_below_20_words(tmp_path, monkeypatch, count, ocr_runs):
+    calls = []
+
+    def fake_ocr(page):
+        calls.append(page.number)
+        return ""
+
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, [words(count)], fake_ocr
+    )
+
+    assert len(calls) == ocr_runs
+    assert chunks[0]["text"] == words(count)
+    assert warnings == []
+
+
+def test_small_text_layer_is_kept_when_ocr_fails(tmp_path, monkeypatch):
+    def broken_ocr(page):
+        raise RuntimeError("tesseract is not installed")
+
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, ["Cover page"], broken_ocr
+    )
+
+    assert [c["text"] for c in chunks] == ["Cover page"]
+    assert chunks[0]["extraction_method"] == "native_text"
+    assert "only 2 words and OCR failed" in warnings[0]
 
 
 def test_ocr_page_uses_tesseract_cmd_from_the_environment(monkeypatch):
@@ -834,6 +896,7 @@ def insert_old_font_text(document, page, point, text, font_name="FMAbhaya"):
 
 
 def extract_made_pdf(path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short pages
     monkeypatch.setattr(ingestion, "find_pdf", lambda row: path)
     return ingestion.extract_pdf(sample_row())
 
@@ -879,7 +942,6 @@ def test_old_font_sinhala_in_a_table_cell_does_not_remove_the_row(
 
 
 def test_page_with_only_old_font_sinhala_is_not_indexed(tmp_path, monkeypatch):
-    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")
     pdf = tmp_path / "sinhala.pdf"
     with pymupdf.open() as document:
         page = document.new_page()

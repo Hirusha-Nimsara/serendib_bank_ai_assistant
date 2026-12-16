@@ -56,6 +56,12 @@ MIN_LAST_WORDS = 60
 # A table piece holds whole rows only, up to about this many words.
 TABLE_MAX_WORDS = 150
 
+# A page with fewer words than this may be a scan with a small text layer (for
+# example only a footer), so OCR is tried too. The OCR text is used only if it
+# has at least this many words more; otherwise the exact PDF text is better.
+OCR_BELOW_WORDS = 20
+OCR_EXTRA_WORDS = 20
+
 # Old Sinhala fonts (FMAbhaya, DL-Manel ...) draw Sinhala letters but store
 # English letters and signs, so their text reads like "ldâm;a .dia;=".
 OLD_SINHALA_FONTS = ("FM", "DL-")
@@ -559,6 +565,49 @@ def remove_old_font_text(page: Any) -> bool:
     return found
 
 
+def read_page_text(
+    page: Any, page_number: int, warnings: list[str]
+) -> tuple[str, str]:
+    """Read one page. Returns (text, extraction method).
+
+    S03 Step 1: a scanned page has no text layer, or only a few words, so read
+    it with OCR (Tesseract). A page that is still empty (blank page, logo
+    only) gives "" and a warning; it never fails the document.
+    """
+    text = clean_text(page.get_text("text"))
+    word_count = len(text.split())
+    if word_count >= OCR_BELOW_WORDS:
+        return text, "native_text"
+
+    try:
+        ocr_text = ocr_page(page)
+    except Exception as exc:
+        if text:
+            warnings.append(
+                f"Page {page_number}: only {word_count} words and OCR failed "
+                f"({exc}); the text layer is kept."
+            )
+        else:
+            warnings.append(
+                f"Page {page_number}: no text layer and OCR failed "
+                f"({exc}); page skipped."
+            )
+        return text, "native_text"
+
+    extra_words = len(ocr_text.split()) - word_count
+    if (ocr_text and not text) or extra_words >= OCR_EXTRA_WORDS:
+        warnings.append(
+            f"Page {page_number}: read with OCR; compare it with the PDF."
+        )
+        return ocr_text, "tesseract_ocr"
+
+    if not text:
+        warnings.append(
+            f"Page {page_number}: no text (blank or image only); page skipped."
+        )
+    return text, "native_text"
+
+
 def extract_pdf(
     row: dict[str, str],
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
@@ -592,34 +641,9 @@ def extract_pdf(
                 warnings.append(
                     f"Page {page_number}: old-font Sinhala text skipped."
                 )
-            text = clean_text(page.get_text("text"))
-
-            extraction_method = "native_text"
-
-            # S03 Step 1: a scanned page has no text layer, so read it with
-            # OCR (Tesseract). A page that is still empty (blank page, logo
-            # only) is skipped with a warning; it never fails the document.
+            text, extraction_method = read_page_text(page, page_number, warnings)
             if not text:
-                try:
-                    text = ocr_page(page)
-                except Exception as exc:
-                    warnings.append(
-                        f"Page {page_number}: no text layer and OCR failed "
-                        f"({exc}); page skipped."
-                    )
-                    continue
-
-                if not text:
-                    warnings.append(
-                        f"Page {page_number}: no text (blank or image only); "
-                        "page skipped."
-                    )
-                    continue
-
-                extraction_method = "tesseract_ocr"
-                warnings.append(
-                    f"Page {page_number}: read with OCR; compare it with the PDF."
-                )
+                continue
 
             if text.count("\ufffd") > 2:
                 raise ValueError(
