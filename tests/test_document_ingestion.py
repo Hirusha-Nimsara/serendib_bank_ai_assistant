@@ -280,6 +280,34 @@ def test_sha256_duplicate_detection():
     assert first != different
 
 
+def test_second_copy_of_the_same_pdf_needs_review(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short page
+    first = tmp_path / "tariff.pdf"
+    second = tmp_path / "tariff_copy.pdf"
+    make_pdf(first, "PIN replacement fee LKR 200 per request.")
+    shutil.copy(first, second)
+    register = tmp_path / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A", local_path=str(first)),
+        approved_row(document_id="DOC-B", local_path=str(second)),
+    ])
+    output = tmp_path / "chunks.jsonl"
+    report = tmp_path / "report.txt"
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--report", str(report),
+    ])
+
+    assert code == 0
+    lines = report.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("ACCEPTED DOC-A")
+    assert lines[1].startswith("NEEDS_REVIEW DOC-B: exact duplicate of DOC-A")
+    # The same text must not be in the search twice.
+    assert {chunk.document_id for chunk in load_chunks(output)} == {"DOC-A"}
+
+
 def test_read_register_rejects_duplicate_ids(tmp_path, monkeypatch):
     register = tmp_path / "source_register.csv"
 
@@ -418,7 +446,8 @@ def test_gate_blocks_rows_that_are_not_ready(overrides, label):
     assert reason
 
 
-def test_main_writes_one_report_line_per_document(tmp_path):
+def test_main_writes_one_report_line_per_document(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short page
     pdf = tmp_path / "fees.pdf"
     make_pdf(pdf, "PIN replacement fee LKR 200 per request.")
     register = tmp_path / "register.csv"
@@ -439,7 +468,7 @@ def test_main_writes_one_report_line_per_document(tmp_path):
         "--report", str(report),
     ])
 
-    assert code == 0
+    assert code == 1  # DOC-D failed, but the chunks of DOC-A are still written
     lines = report.read_text(encoding="utf-8").splitlines()
     assert lines[0].startswith("ACCEPTED DOC-A")
     assert lines[1].startswith("SKIPPED DOC-B")
@@ -449,6 +478,27 @@ def test_main_writes_one_report_line_per_document(tmp_path):
     # Only the accepted document is written, and the search loader reads it.
     chunks = load_chunks(output)
     assert {chunk.document_id for chunk in chunks} == {"DOC-A"}
+
+
+def test_blocked_rows_are_not_a_failed_run(tmp_path, monkeypatch):
+    # SKIPPED and NEEDS_REVIEW are normal: the register asked for them.
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short page
+    pdf = tmp_path / "fees.pdf"
+    make_pdf(pdf, "PIN replacement fee LKR 200 per request.")
+    register = tmp_path / "register.csv"
+    write_register(register, [
+        approved_row(document_id="DOC-A", local_path=str(pdf)),
+        approved_row(document_id="DOC-B", permission_status="Excluded"),
+        approved_row(document_id="DOC-C", publisher=""),
+    ])
+
+    code = ingestion.main([
+        "--register", str(register),
+        "--output", str(tmp_path / "chunks.jsonl"),
+        "--report", str(tmp_path / "report.txt"),
+    ])
+
+    assert code == 0
 
 
 @pytest.mark.parametrize(
@@ -562,6 +612,67 @@ def test_scanned_page_is_read_with_ocr_and_marked(tmp_path, monkeypatch):
     assert chunks[0]["extraction_method"] == "tesseract_ocr"
     assert chunks[1]["extraction_method"] == "native_text"
     assert any("read with OCR" in warning for warning in warnings)
+
+
+def words(count, name="w"):
+    return " ".join(f"{name}{i}" for i in range(count))
+
+
+def test_scanned_page_with_a_small_text_layer_is_read_with_ocr(
+    tmp_path, monkeypatch
+):
+    # A scan often has a few real words on it, like a footer or a page number.
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, ["Page 1 of 9"], lambda page: words(40, "scan")
+    )
+
+    assert [c["text"] for c in chunks] == [words(40, "scan")]
+    assert chunks[0]["extraction_method"] == "tesseract_ocr"
+    assert warnings == ["Page 1: read with OCR; compare it with the PDF."]
+
+
+@pytest.mark.parametrize(("ocr_count", "method"), [
+    (23, "native_text"),     # 19 words more: not clearly better
+    (24, "tesseract_ocr"),   # 20 words more
+])
+def test_ocr_must_find_at_least_20_more_words(
+    tmp_path, monkeypatch, ocr_count, method
+):
+    chunks, _, _ = extract_with_fake_ocr(
+        tmp_path, monkeypatch, [words(4)], lambda page: words(ocr_count, "scan")
+    )
+
+    assert chunks[0]["extraction_method"] == method
+
+
+@pytest.mark.parametrize(("count", "ocr_runs"), [(19, 1), (20, 0)])
+def test_ocr_runs_only_below_20_words(tmp_path, monkeypatch, count, ocr_runs):
+    calls = []
+
+    def fake_ocr(page):
+        calls.append(page.number)
+        return ""
+
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, [words(count)], fake_ocr
+    )
+
+    assert len(calls) == ocr_runs
+    assert chunks[0]["text"] == words(count)
+    assert warnings == []
+
+
+def test_small_text_layer_is_kept_when_ocr_fails(tmp_path, monkeypatch):
+    def broken_ocr(page):
+        raise RuntimeError("tesseract is not installed")
+
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, ["Cover page"], broken_ocr
+    )
+
+    assert [c["text"] for c in chunks] == ["Cover page"]
+    assert chunks[0]["extraction_method"] == "native_text"
+    assert "only 2 words and OCR failed" in warnings[0]
 
 
 def test_ocr_page_uses_tesseract_cmd_from_the_environment(monkeypatch):
@@ -808,6 +919,22 @@ def test_table_without_numbered_rows_has_a_one_row_header():
     assert ingestion.header_size(rows) == 1
 
 
+def test_table_numbered_from_the_first_row_has_no_header():
+    # Like page 2 of the tariff: the table goes on from page 1 with row 11.
+    rows = [
+        [f"{i}.", f"Charge number {i} for every card type", "LKR 100"]
+        for i in range(11, 61)
+    ]
+
+    assert ingestion.header_size(rows) == 0
+    pieces = ingestion.table_pieces(rows)
+
+    # Every row is there once: row 11 is not repeated on top of each piece.
+    assert len(pieces) > 1
+    lines = [line for piece in pieces for line in piece.split("\n")]
+    assert lines == [ingestion.table_line(row) for row in rows]
+
+
 def test_every_piece_repeats_the_title_and_the_column_names():
     pieces = ingestion.table_pieces(TARIFF_ROWS)
 
@@ -834,6 +961,7 @@ def insert_old_font_text(document, page, point, text, font_name="FMAbhaya"):
 
 
 def extract_made_pdf(path, monkeypatch):
+    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")  # short pages
     monkeypatch.setattr(ingestion, "find_pdf", lambda row: path)
     return ingestion.extract_pdf(sample_row())
 
@@ -879,7 +1007,6 @@ def test_old_font_sinhala_in_a_table_cell_does_not_remove_the_row(
 
 
 def test_page_with_only_old_font_sinhala_is_not_indexed(tmp_path, monkeypatch):
-    monkeypatch.setattr(ingestion, "ocr_page", lambda page: "")
     pdf = tmp_path / "sinhala.pdf"
     with pymupdf.open() as document:
         page = document.new_page()

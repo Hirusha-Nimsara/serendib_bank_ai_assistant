@@ -8,6 +8,7 @@ The source register is the gate. A document is ingested only when its row has
 an indexable permission, document_status accepted (or accepted_after_ocr),
 validation_status validated, approval_status approved, and complete metadata.
 Every document gets one report line: ACCEPTED, SKIPPED, NEEDS_REVIEW or FAILED.
+The script exits with 1 when a document FAILED or when none was accepted.
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ REPORT_FILE = OUTPUT_DIR / "ingestion_report.txt"
 # S03 Step 2 and Lab 7 Part 1 (make_chunks): fixed word windows with overlap.
 # A window has 150 words and the next one starts 120 words later, so two
 # neighbours share 30 words. A last piece under 60 words is joined to the one
-# before it, so every chunk has about 120-180 words (a joined one is < 180).
+# before it. So a long text gives chunks of 60-179 words, most of them 150.
+# A short page or section is one chunk of its own, even if it has few words.
 # The title is put in front of every chunk at search time: bm25.py and
 # dense.py both use "title + text", so the stored text stays clean to cite.
 MAX_WORDS = 150
@@ -55,6 +57,12 @@ OVERLAP_WORDS = 30
 MIN_LAST_WORDS = 60
 # A table piece holds whole rows only, up to about this many words.
 TABLE_MAX_WORDS = 150
+
+# A page with fewer words than this may be a scan with a small text layer (for
+# example only a footer), so OCR is tried too. The OCR text is used only if it
+# has at least this many words more; otherwise the exact PDF text is better.
+OCR_BELOW_WORDS = 20
+OCR_EXTRA_WORDS = 20
 
 # Old Sinhala fonts (FMAbhaya, DL-Manel ...) draw Sinhala letters but store
 # English letters and signs, so their text reads like "ldâm;a .dia;=".
@@ -337,8 +345,9 @@ def find_pdf(row: dict[str, str]) -> Path:
 def split_words(text: str) -> list[str]:
     """Cut text into windows of MAX_WORDS words with OVERLAP_WORDS overlap.
 
-    If the last window adds fewer than MIN_LAST_WORDS words, it is joined to
-    the window before it instead of becoming a tiny chunk of its own.
+    If the last window has fewer than MIN_LAST_WORDS words (the overlap words
+    count too), it is joined to the window before it instead of becoming a
+    tiny chunk of its own. A text shorter than one window is one chunk.
     """
     words = text.split()
     step = MAX_WORDS - OVERLAP_WORDS
@@ -438,10 +447,12 @@ def header_size(rows: list[list[str]]) -> int:
     Bank tariffs number their rows (1, 2, 3 ...). Everything above the first
     numbered row is the header: often a title row plus the column names.
     At most 3 rows. A table without numbered rows has a one-row header.
+    A table that starts with a numbered row has no header (0): it usually
+    goes on from the page before, so its first row is data.
     Check the header in --preview when validating.
     """
     for index, row in enumerate(rows[:4]):
-        if index > 0 and row[0].strip().rstrip(".").isdigit():
+        if row[0].strip().rstrip(".").isdigit():
             return index
     return 1
 
@@ -460,7 +471,7 @@ def table_pieces(rows: list[list[str]]) -> list[str]:
         return []
 
     size = header_size(rows)
-    header = "\n".join(table_line(row) for row in rows[:size])
+    header = [table_line(row) for row in rows[:size]]  # empty if no header
     header_words = sum(len(cell.split()) for row in rows[:size] for cell in row)
 
     pieces = []
@@ -469,13 +480,13 @@ def table_pieces(rows: list[list[str]]) -> list[str]:
     for row in rows[size:]:
         row_words = sum(len(cell.split()) for cell in row)
         if current and words + row_words > TABLE_MAX_WORDS:
-            pieces.append(header + "\n" + "\n".join(current))
+            pieces.append("\n".join(header + current))
             current = []
             words = header_words
         current.append(table_line(row))
         words += row_words
 
-    pieces.append(header + ("\n" + "\n".join(current) if current else ""))
+    pieces.append("\n".join(header + current))
     return pieces
 
 
@@ -559,6 +570,49 @@ def remove_old_font_text(page: Any) -> bool:
     return found
 
 
+def read_page_text(
+    page: Any, page_number: int, warnings: list[str]
+) -> tuple[str, str]:
+    """Read one page. Returns (text, extraction method).
+
+    S03 Step 1: a scanned page has no text layer, or only a few words, so read
+    it with OCR (Tesseract). A page that is still empty (blank page, logo
+    only) gives "" and a warning; it never fails the document.
+    """
+    text = clean_text(page.get_text("text"))
+    word_count = len(text.split())
+    if word_count >= OCR_BELOW_WORDS:
+        return text, "native_text"
+
+    try:
+        ocr_text = ocr_page(page)
+    except Exception as exc:
+        if text:
+            warnings.append(
+                f"Page {page_number}: only {word_count} words and OCR failed "
+                f"({exc}); the text layer is kept."
+            )
+        else:
+            warnings.append(
+                f"Page {page_number}: no text layer and OCR failed "
+                f"({exc}); page skipped."
+            )
+        return text, "native_text"
+
+    extra_words = len(ocr_text.split()) - word_count
+    if (ocr_text and not text) or extra_words >= OCR_EXTRA_WORDS:
+        warnings.append(
+            f"Page {page_number}: read with OCR; compare it with the PDF."
+        )
+        return ocr_text, "tesseract_ocr"
+
+    if not text:
+        warnings.append(
+            f"Page {page_number}: no text (blank or image only); page skipped."
+        )
+    return text, "native_text"
+
+
 def extract_pdf(
     row: dict[str, str],
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
@@ -592,34 +646,9 @@ def extract_pdf(
                 warnings.append(
                     f"Page {page_number}: old-font Sinhala text skipped."
                 )
-            text = clean_text(page.get_text("text"))
-
-            extraction_method = "native_text"
-
-            # S03 Step 1: a scanned page has no text layer, so read it with
-            # OCR (Tesseract). A page that is still empty (blank page, logo
-            # only) is skipped with a warning; it never fails the document.
+            text, extraction_method = read_page_text(page, page_number, warnings)
             if not text:
-                try:
-                    text = ocr_page(page)
-                except Exception as exc:
-                    warnings.append(
-                        f"Page {page_number}: no text layer and OCR failed "
-                        f"({exc}); page skipped."
-                    )
-                    continue
-
-                if not text:
-                    warnings.append(
-                        f"Page {page_number}: no text (blank or image only); "
-                        "page skipped."
-                    )
-                    continue
-
-                extraction_method = "tesseract_ocr"
-                warnings.append(
-                    f"Page {page_number}: read with OCR; compare it with the PDF."
-                )
+                continue
 
             if text.count("\ufffd") > 2:
                 raise ValueError(
@@ -931,7 +960,11 @@ def main(argv: list[str] | None = None) -> int:
     print("\n".join(report))
     print(f"Report saved to: {args.report}")
 
-    return 0 if accepted_chunks else 1
+    # Exit code 1 tells the caller that something broke. The good documents
+    # are still written above.
+    if counts[FAILED] or not accepted_chunks:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
