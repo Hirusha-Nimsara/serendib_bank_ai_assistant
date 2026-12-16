@@ -47,6 +47,8 @@ REPORT_FILE = OUTPUT_DIR / "ingestion_report.txt"
 
 MAX_WORDS = 160
 OVERLAP_WORDS = 35
+# A table piece holds whole rows only, up to about this many words.
+TABLE_MAX_WORDS = 150
 TIMEOUT = 25
 
 REQUIRED_REGISTER_FIELDS = {
@@ -107,6 +109,12 @@ def clean_text(value: str) -> str:
     value = unicodedata.normalize("NFKC", value or "")
     value = value.replace("\x00", " ")
     return re.sub(r"\s+", " ", value).strip()
+
+
+def clean_lines(value: str) -> str:
+    """Clean each line but keep the line breaks (one table row per line)."""
+    lines = (clean_text(line) for line in (value or "").splitlines())
+    return "\n".join(line for line in lines if line)
 
 
 def sha256_file(path: Path) -> str:
@@ -337,6 +345,7 @@ def make_chunk(
     source_format: str,
     extraction_method: str = "native_text",
     validation_status: str | None = None,
+    content_type: str = "text",
 ) -> dict[str, Any]:
 
     document_id = row["document_id"].strip()
@@ -346,7 +355,7 @@ def make_chunk(
     return {
         "chunk_id": chunk_id,
         "document_id": document_id,
-        "text": clean_text(text),
+        "text": clean_lines(text),
         "title": row["document_title"].strip(),
         "publisher": row["publisher"].strip(),
         "source_url": row["source_url"].strip(),
@@ -373,6 +382,7 @@ def make_chunk(
         "version": row.get("version", "").strip(),
         "extraction_method": extraction_method,
         "extraction_status": "extracted",
+        "content_type": content_type,
         "validation_status": (
             validation_status
             or row.get("validation_status", "pending_review").strip()
@@ -382,6 +392,88 @@ def make_chunk(
             row.get("approval_status", "pending").strip() or "pending"
         ),
     }
+
+
+def table_rows(table: Any) -> list[list[str]]:
+    """The cells of one table, row by row, without empty rows."""
+    rows = []
+    for row in table.extract():
+        # A "|" inside a cell would look like a new column.
+        cells = [clean_text(str(cell or "")).replace("|", "/") for cell in row]
+        if any(cells):
+            rows.append(cells)
+    return rows
+
+
+def table_line(cells: list[str]) -> str:
+    """One table row on one line, cells separated by " | " (like CSV)."""
+    return " | ".join(cells)
+
+
+def table_pieces(rows: list[list[str]]) -> list[str]:
+    """Turn a table into text pieces: header row first, one row per line.
+
+    S03 Step 1: tables are kept as rows (Markdown or CSV), not flattened into
+    word soup. We use the CSV style without extra "|" or "---" marks, because
+    the search's check_chunks() counts those marks as non-words.
+    Lab 8 Part 4 ("search small, send big"): a whole table is one unit.
+    A long table is split only between rows, and every piece repeats the
+    header, so a row is never cut in half (a cut row is a chunking failure).
+    The first row is taken as the header; check this when validating.
+    """
+    if not rows:
+        return []
+
+    header = table_line(rows[0])
+    header_words = sum(len(cell.split()) for cell in rows[0])
+
+    pieces = []
+    current: list[str] = []
+    words = header_words
+    for row in rows[1:]:
+        row_words = sum(len(cell.split()) for cell in row)
+        if current and words + row_words > TABLE_MAX_WORDS:
+            pieces.append(header + "\n" + "\n".join(current))
+            current = []
+            words = header_words
+        current.append(table_line(row))
+        words += row_words
+
+    pieces.append(header + ("\n" + "\n".join(current) if current else ""))
+    return pieces
+
+
+def split_page(
+    page: Any, text: str, page_number: int, warnings: list[str]
+) -> tuple[str, list[str]]:
+    """Separate one page into normal text and table pieces.
+
+    The words inside a table area are taken out of the normal text, so each
+    table appears once, as its own chunk (before, every table appeared twice).
+    S03 failure stages: a table read wrongly here is a "parsing" failure, so
+    always read the parsed table next to the PDF before approving a document.
+    """
+    try:
+        tables = page.find_tables().tables
+    except Exception as exc:
+        warnings.append(f"Page {page_number} table extraction failed: {exc}")
+        return text, []
+
+    if not tables:
+        return text, []
+
+    areas = [fitz.Rect(table.bbox) for table in tables]
+    outside = []
+    for block in page.get_text("blocks", sort=True):
+        x0, y0, x1, y1, block_text = block[:5]
+        centre = fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
+        if not any(centre in area for area in areas):
+            outside.append(block_text)
+
+    pieces = []
+    for table in tables:
+        pieces.extend(table_pieces(table_rows(table)))
+    return clean_text(" ".join(outside)), pieces
 
 
 def ocr_page(page: Any) -> str:
@@ -466,30 +558,13 @@ def extract_pdf(
                     f"Page {page_number} contains replacement characters."
                 )
 
-            # Extract tables and report failures without hiding them.
-            try:
-                tables = page.find_tables()
-
-                for table in tables.tables:
-                    rows = table.extract()
-
-                    for table_row in rows:
-                        values = [
-                            clean_text(str(value or ""))
-                            for value in table_row
-                        ]
-
-                        if any(values):
-                            text += "\n" + " | ".join(values)
-
-            except Exception as exc:
-                warnings.append(
-                    f"Page {page_number} table extraction failed: {exc}"
-                )
+            # OCR text has no table structure; only native pages are searched.
+            table_texts: list[str] = []
+            if extraction_method == "native_text":
+                text, table_texts = split_page(page, text, page_number, warnings)
 
             for piece in split_words(text):
                 chunk_number += 1
-
                 result.append(
                     make_chunk(
                         row,
@@ -498,6 +573,20 @@ def extract_pdf(
                         page=page_number,
                         source_format="pdf",
                         extraction_method=extraction_method,
+                    )
+                )
+
+            for piece in table_texts:
+                chunk_number += 1
+                result.append(
+                    make_chunk(
+                        row,
+                        piece,
+                        chunk_number,
+                        page=page_number,
+                        source_format="pdf",
+                        extraction_method=extraction_method,
+                        content_type="table",
                     )
                 )
 

@@ -7,7 +7,7 @@ import pymupdf
 import pytest
 
 from scripts import ingest_documents as ingestion
-from serendib_assistant.retrieval.chunks import load_chunks
+from serendib_assistant.retrieval.chunks import check_chunks, load_chunks
 
 
 def sample_row(**overrides):
@@ -578,3 +578,123 @@ def test_write_chunk_file_replaces_the_file_and_leaves_no_temp_file(tmp_path):
 
     assert json.loads(output.read_text(encoding="utf-8")) == {"chunk_id": "new"}
     assert [path.name for path in tmp_path.iterdir()] == ["chunks.jsonl"]
+
+
+# ---- Tables (Must fix 7) ----------------------------------------------------
+
+FEE_HEADER = ("No", "Description", "Fee")
+
+
+def fee_rows(count=12):
+    """A fee table like the People's Bank tariff (Lab 9 Part 5 test cases)."""
+    rows = [(str(i), f"Service number {i}", f"LKR {i * 100 + 5}")
+            for i in range(1, count + 1)]
+    rows[8] = ("9", "PIN replacement", "LKR 200")
+    rows[9] = ("10", "Replacement card", "LKR 750")
+    return [FEE_HEADER, *rows]
+
+
+def draw_table(page, top, rows, widths=(40, 260, 120), row_height=20):
+    """Draw a grid table with lines, like most bank tariff PDFs."""
+    y = top
+    for row in rows:
+        x = 72
+        for text, width in zip(row, widths):
+            page.draw_rect(pymupdf.Rect(x, y, x + width, y + row_height),
+                           color=(0, 0, 0), width=0.7)
+            page.insert_text((x + 4, y + 14), text, fontsize=10)
+            x += width
+        y += row_height
+
+
+def make_fee_pdf(path, filler_words=0):
+    with pymupdf.open() as document:
+        if filler_words:
+            page = document.new_page()
+            filler = " ".join(f"general{i % 50} terms" for i in range(filler_words))
+            page.insert_textbox(pymupdf.Rect(72, 72, 520, 770), filler, fontsize=8)
+        page = document.new_page()
+        page.insert_text((72, 60), "Credit Card Tariff from February 2026.")
+        draw_table(page, 80, fee_rows())
+        document.save(path)
+
+
+def test_fee_table_is_one_chunk_with_header_and_whole_rows(tmp_path, monkeypatch):
+    pdf = tmp_path / "tariff.pdf"
+    make_fee_pdf(pdf)
+    monkeypatch.setattr(ingestion, "find_pdf", lambda row: pdf)
+
+    chunks, _, _ = ingestion.extract_pdf(sample_row())
+
+    tables = [c for c in chunks if c["content_type"] == "table"]
+    texts = [c for c in chunks if c["content_type"] == "text"]
+    assert len(tables) == 1
+    lines = tables[0]["text"].splitlines()
+    assert lines[0] == "No | Description | Fee"
+    assert "9 | PIN replacement | LKR 200" in lines
+    assert "10 | Replacement card | LKR 750" in lines
+    # The table words are no longer repeated in the normal text chunk.
+    assert texts[0]["text"] == "Credit Card Tariff from February 2026."
+    assert all("PIN replacement" not in c["text"] for c in texts)
+
+
+def test_long_table_is_split_between_rows_and_repeats_the_header():
+    rows = [["No", "Description", "Fee"]] + [
+        [str(i), f"Fee item {i} for cards", f"LKR {i}"] for i in range(1, 81)
+    ]
+
+    pieces = ingestion.table_pieces(rows)
+
+    assert len(pieces) > 1
+    body_lines = []
+    for piece in pieces:
+        lines = piece.splitlines()
+        assert lines[0] == "No | Description | Fee"
+        body_lines.extend(lines[1:])
+    # Every row is in exactly one piece, whole, in the original order.
+    assert body_lines == [ingestion.table_line(row) for row in rows[1:]]
+
+
+def test_a_row_longer_than_the_limit_is_never_cut():
+    long_cell = " ".join(["word"] * (ingestion.TABLE_MAX_WORDS + 20))
+    rows = [["Item", "Note"], ["A", "short"], ["B", long_cell], ["C", "short"]]
+
+    pieces = ingestion.table_pieces(rows)
+
+    assert any(f"B | {long_cell}" in piece.splitlines() for piece in pieces)
+
+
+def test_table_rows_drop_empty_rows_and_protect_the_column_marker():
+    class FakeTable:
+        def extract(self):
+            return [["Fee", "Note"], [None, ""], ["LKR 200", "a|b"]]
+
+    assert ingestion.table_rows(FakeTable()) == [["Fee", "Note"], ["LKR 200", "a/b"]]
+
+
+def test_pin_fee_question_finds_the_whole_row_after_ingest(tmp_path):
+    """Our Lab 9 Part 5 acceptance check, on a synthetic copy of the tariff."""
+    from serendib_assistant.retrieval.bm25 import BM25Index
+
+    pdf = tmp_path / "tariff.pdf"
+    make_fee_pdf(pdf, filler_words=400)
+    register = tmp_path / "register.csv"
+    write_register(register, [approved_row(local_path=str(pdf))])
+    output = tmp_path / "chunks.jsonl"
+
+    ingestion.main([
+        "--register", str(register),
+        "--output", str(output),
+        "--report", str(tmp_path / "report.txt"),
+    ])
+
+    chunks = load_chunks(output)
+    # No warnings from the search side's chunk checks (except category,
+    # which the test register fills correctly anyway).
+    assert check_chunks(chunks) == []
+    best_id, _ = BM25Index(chunks).search(
+        "What is the PIN replacement fee for a credit card?"
+    )[0]
+    best = next(chunk for chunk in chunks if chunk.chunk_id == best_id)
+    assert "9 | PIN replacement | LKR 200" in best.text.splitlines()
+    assert best.page == 2
