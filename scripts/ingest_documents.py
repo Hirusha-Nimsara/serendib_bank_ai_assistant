@@ -444,10 +444,12 @@ def header_size(rows: list[list[str]]) -> int:
     Bank tariffs number their rows (1, 2, 3 ...). Everything above the first
     numbered row is the header: often a title row plus the column names.
     At most 3 rows. A table without numbered rows has a one-row header.
+    A table that starts with a numbered row has no header (0): it usually
+    goes on from the page before, so its first row is data.
     Check the header in --preview when validating.
     """
     for index, row in enumerate(rows[:4]):
-        if index > 0 and row[0].strip().rstrip(".").isdigit():
+        if row[0].strip().rstrip(".").isdigit():
             return index
     return 1
 
@@ -466,7 +468,7 @@ def table_pieces(rows: list[list[str]]) -> list[str]:
         return []
 
     size = header_size(rows)
-    header = "\n".join(table_line(row) for row in rows[:size])
+    header = [table_line(row) for row in rows[:size]]  # empty if no header
     header_words = sum(len(cell.split()) for row in rows[:size] for cell in row)
 
     pieces = []
@@ -475,13 +477,13 @@ def table_pieces(rows: list[list[str]]) -> list[str]:
     for row in rows[size:]:
         row_words = sum(len(cell.split()) for cell in row)
         if current and words + row_words > TABLE_MAX_WORDS:
-            pieces.append(header + "\n" + "\n".join(current))
+            pieces.append("\n".join(header + current))
             current = []
             words = header_words
         current.append(table_line(row))
         words += row_words
 
-    pieces.append(header + ("\n" + "\n".join(current) if current else ""))
+    pieces.append("\n".join(header + current))
     return pieces
 
 

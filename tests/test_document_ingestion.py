@@ -870,6 +870,22 @@ def test_table_without_numbered_rows_has_a_one_row_header():
     assert ingestion.header_size(rows) == 1
 
 
+def test_table_numbered_from_the_first_row_has_no_header():
+    # Like page 2 of the tariff: the table goes on from page 1 with row 11.
+    rows = [
+        [f"{i}.", f"Charge number {i} for every card type", "LKR 100"]
+        for i in range(11, 61)
+    ]
+
+    assert ingestion.header_size(rows) == 0
+    pieces = ingestion.table_pieces(rows)
+
+    # Every row is there once: row 11 is not repeated on top of each piece.
+    assert len(pieces) > 1
+    lines = [line for piece in pieces for line in piece.split("\n")]
+    assert lines == [ingestion.table_line(row) for row in rows]
+
+
 def test_every_piece_repeats_the_title_and_the_column_names():
     pieces = ingestion.table_pieces(TARIFF_ROWS)
 
