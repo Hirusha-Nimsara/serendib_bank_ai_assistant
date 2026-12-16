@@ -1,6 +1,7 @@
 
 import csv
 import json
+import shutil
 
 import pymupdf
 import pytest
@@ -446,3 +447,102 @@ def test_check_register_lists_problems_and_writes_nothing(tmp_path, capsys):
     assert "CBSL" in printed
     assert "2 rows: 1 ready to ingest, 1 with problems." in printed
     assert not output.exists()
+
+
+# ---- Blank and scanned pages ----------------------------------------------
+
+
+def make_pages(path, texts):
+    """Make a PDF with one page per text. An empty text gives a blank page."""
+    with pymupdf.open() as document:
+        for text in texts:
+            page = document.new_page()
+            if text:
+                page.insert_text((72, 72), text)
+        document.save(path)
+
+
+def extract_with_fake_ocr(tmp_path, monkeypatch, texts, fake_ocr):
+    pdf = tmp_path / "pages.pdf"
+    make_pages(pdf, texts)
+    monkeypatch.setattr(ingestion, "find_pdf", lambda row: pdf)
+    monkeypatch.setattr(ingestion, "ocr_page", fake_ocr)
+    return ingestion.extract_pdf(sample_row())
+
+
+def test_blank_page_is_skipped_and_the_rest_is_kept(tmp_path, monkeypatch):
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch,
+        ["Page one text.", "", "Page three text."],
+        lambda page: "",
+    )
+
+    assert [chunk["page"] for chunk in chunks] == [1, 3]
+    assert any(warning.startswith("Page 2: no text") for warning in warnings)
+
+
+def test_document_fails_only_when_no_page_has_text(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="No text found on any page"):
+        extract_with_fake_ocr(tmp_path, monkeypatch, ["", ""], lambda page: "")
+
+
+def test_ocr_failure_skips_that_page_with_a_warning(tmp_path, monkeypatch):
+    def broken_ocr(page):
+        raise RuntimeError("tesseract is not installed")
+
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch, ["Page one text.", ""], broken_ocr
+    )
+
+    assert [chunk["page"] for chunk in chunks] == [1]
+    assert any("OCR failed (tesseract is not installed)" in w for w in warnings)
+
+
+def test_scanned_page_is_read_with_ocr_and_marked(tmp_path, monkeypatch):
+    chunks, _, warnings = extract_with_fake_ocr(
+        tmp_path, monkeypatch,
+        ["", "Normal page."],
+        lambda page: "Scanned fee table text",
+    )
+
+    assert chunks[0]["page"] == 1
+    assert chunks[0]["extraction_method"] == "tesseract_ocr"
+    assert chunks[1]["extraction_method"] == "native_text"
+    assert any("read with OCR" in warning for warning in warnings)
+
+
+def test_ocr_page_uses_tesseract_cmd_from_the_environment(monkeypatch):
+    pytesseract = pytest.importorskip("pytesseract")
+    monkeypatch.setenv("TESSERACT_CMD", "/custom/tesseract")
+    monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
+    monkeypatch.setattr(
+        pytesseract, "image_to_string", lambda image, lang: "  Hello   OCR "
+    )
+
+    with pymupdf.open() as document:
+        text = ingestion.ocr_page(document.new_page())
+
+    assert text == "Hello OCR"
+    assert pytesseract.pytesseract.tesseract_cmd == "/custom/tesseract"
+
+
+@pytest.mark.skipif(
+    shutil.which("tesseract") is None, reason="Tesseract program not installed"
+)
+def test_real_ocr_reads_a_scanned_page(monkeypatch):
+    monkeypatch.delenv("TESSERACT_CMD", raising=False)
+    # Make a "scanned" page: a picture of text, with no text layer.
+    with pymupdf.open() as source:
+        page = source.new_page()
+        page.insert_text((72, 72), "PIN replacement fee LKR 200", fontsize=16)
+        picture = page.get_pixmap(matrix=pymupdf.Matrix(2, 2))
+
+    with pymupdf.open() as scanned:
+        scanned_page = scanned.new_page()
+        scanned_page.insert_image(scanned_page.rect, pixmap=picture)
+        assert scanned_page.get_text("text").strip() == ""
+
+        text = ingestion.ocr_page(scanned_page)
+
+    assert "PIN replacement" in text
+    assert "200" in text

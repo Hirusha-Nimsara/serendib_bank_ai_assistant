@@ -28,6 +28,7 @@ from typing import Any
 import pymupdf
 import requests
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 
 fitz = pymupdf
 
@@ -372,6 +373,25 @@ def make_chunk(
     }
 
 
+def ocr_page(page: Any) -> str:
+    """Read the text of one scanned page with Tesseract OCR.
+
+    The Tesseract program is installed separately (see README). If it is not
+    on the PATH, set TESSERACT_CMD in .env to its full path.
+    """
+    import pytesseract
+    from PIL import Image
+
+    command = os.environ.get("TESSERACT_CMD", "").strip()
+    if command:
+        pytesseract.pytesseract.tesseract_cmd = command
+
+    # Render the page at twice the normal size: OCR reads small print better.
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    return clean_text(pytesseract.image_to_string(image, lang="eng"))
+
+
 def extract_pdf(
     row: dict[str, str],
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
@@ -405,59 +425,30 @@ def extract_pdf(
 
             extraction_method = "native_text"
 
-            # OCR fallback for scanned PDF pages.
+            # S03 Step 1: a scanned page has no text layer, so read it with
+            # OCR (Tesseract). A page that is still empty (blank page, logo
+            # only) is skipped with a warning; it never fails the document.
             if not text:
                 try:
-                    import pytesseract
-                    from PIL import Image
-
-                    tesseract_cmd = os.environ.get(
-                        "TESSERACT_CMD", ""
-                    )
-
-                    if not tesseract_cmd:
-                        default_tesseract = Path(
-                            r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-                        )
-
-                        if default_tesseract.is_file():
-                            tesseract_cmd = str(default_tesseract)
-
-                    if tesseract_cmd:
-                        pytesseract.pytesseract.tesseract_cmd = (
-                            tesseract_cmd
-                        )
-
-                    pix = page.get_pixmap(
-                        matrix=fitz.Matrix(2, 2),
-                        alpha=False,
-                    )
-
-                    image = Image.frombytes(
-                        "RGB",
-                        (pix.width, pix.height),
-                        pix.samples,
-                    )
-
-                    text = clean_text(
-                        pytesseract.image_to_string(
-                            image,
-                            lang="eng",
-                        )
-                    )
-
+                    text = ocr_page(page)
                 except Exception as exc:
-                    raise ValueError(
-                        f"Page {page_number} OCR failed: {exc}"
-                    ) from exc
+                    warnings.append(
+                        f"Page {page_number}: no text layer and OCR failed "
+                        f"({exc}); page skipped."
+                    )
+                    continue
 
                 if not text:
-                    raise ValueError(
-                        f"Page {page_number} has no extractable text "
-                        "after OCR."
+                    warnings.append(
+                        f"Page {page_number}: no text (blank or image only); "
+                        "page skipped."
                     )
+                    continue
 
                 extraction_method = "tesseract_ocr"
+                warnings.append(
+                    f"Page {page_number}: read with OCR; compare it with the PDF."
+                )
 
             if text.count("\ufffd") > 2:
                 raise ValueError(
@@ -498,6 +489,9 @@ def extract_pdf(
                         extraction_method=extraction_method,
                     )
                 )
+
+        if not result:
+            raise ValueError("No text found on any page.")
 
         return result, digest, warnings
 
@@ -625,6 +619,7 @@ def check_register(rows: list[dict[str, str]]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv(ROOT / ".env")  # for TESSERACT_CMD; .env is never committed
     args = parse_args(argv)
     rows = read_register(args.register)
 

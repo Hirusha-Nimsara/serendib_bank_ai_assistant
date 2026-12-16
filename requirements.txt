@@ -22,6 +22,8 @@ pydantic==2.14.4
 # Document processing
 pymupdf==2.2
 beautifulsoup4==4.15.0
+# OCR for scanned PDF pages. Also install the Tesseract program (README).
+pytesseract==0.3.13
 requests==2.34.2
 
 # Testing and code quality
