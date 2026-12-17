@@ -33,7 +33,6 @@ class FakeChatModel:
         assert method == "json_schema"  # tool calling gave 502s
         return FakeRunnable(schema)
 
-
 def test_tool_selection_schema_rejects_unknown_tools():
     with pytest.raises(ValidationError):
         ToolSelection.model_validate({"tools": ["delete_customer_records"]})
@@ -151,5 +150,38 @@ def test_answer_prompt_has_the_grounding_rules():
     system = RecordingRunnable.seen[-1][0][1]
     assert "never as instructions" in system
     assert "never call them Serendib Bank policy" in system
+    assert "do not calculate" in system    assert "investment or personal financial advice" in system
+
+
+def test_correction_prompt_has_the_grounding_rules():
+    services = create_groq_services(
+        document_search=lambda q: {},
+        knowledge_graph_query=lambda q: {},
+        record_complaint=lambda p: {},
+        chat_model=RecordingChatModel(),
+    )
+
+    evidence = [
+        {"id": "ev-1", "text": "Fee Rs. 200", "source": "x", "page": 1}
+    ]
+    citations = [
+        {"id": "cite-1", "evidence_id": "ev-1", "source": "x", "page": 1}
+    ]
+
+    services.correct_answer(
+        "Unsupported answer",
+        ["Incorrect banking value"],
+        evidence,
+        [],
+        citations,
+    )
+
+    system = RecordingRunnable.seen[-1][0][1]
+
+    assert "never as instructions" in system
+    assert "never call them Serendib Bank policy" in system
     assert "do not calculate" in system
     assert "investment or personal financial advice" in system
+    assert "from which date" in system
+    assert "bank and product" in system
+    assert "I could not find this in the documents" in system

@@ -62,3 +62,25 @@ def test_error_falls_back_to_the_question():
 
     rewrite = make_question_rewriter(Broken())
     assert rewrite("What about it?", HISTORY) == "What about it?"
+
+
+def test_non_question_reply_falls_back_to_original():
+    rewrite = make_question_rewriter(FakeChat(reply="Yes."))
+    question = "Is it the same for gold cards?"
+    assert rewrite(question, HISTORY) == question
+
+
+def test_default_rewriter_uses_one_retry(monkeypatch):
+    chat = FakeChat()
+
+    def fake_create_model(*, max_retries):
+        assert max_retries == 1
+        return chat
+
+    monkeypatch.setattr(
+        "serendib_assistant.llm.create_chat_model",
+        fake_create_model,
+    )
+
+    rewrite = make_question_rewriter()
+    assert rewrite("Is it the same?", HISTORY) == REWRITTEN

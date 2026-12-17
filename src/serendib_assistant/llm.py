@@ -118,14 +118,21 @@ GROUNDING_RULES = (
     "never call them Serendib Bank policy. "
     "Copy every amount, rate and date exactly as written in the evidence; "
     "do not calculate new numbers. "
-    "If a rule has an effective date in the future, say from which date it "
-    "applies. "
-    "Never give investment or personal financial advice."
+    "If the evidence gives an effective date, always say from which date "
+    "the rule applies. "
+    "Never give investment or personal financial advice. "
+    "Answer only if the evidence is about the bank and product in the "
+    "question. There are no Serendib Bank product documents, so for a "
+    "question about Serendib Bank's own products, rates or fees, return "
+    "exactly 'I could not find this in the documents'."
 )
 
 
 def create_chat_model(
-    model: str | None = None, api_key: str | None = None
+    model: str | None = None,
+    api_key: str | None = None,
+    *,
+    max_retries: int = 6,
 ) -> Any:
     """The one Groq chat model used by the whole assistant.
 
@@ -144,8 +151,10 @@ def create_chat_model(
         model=resolved_model,
         api_key=resolved_key,
         temperature=0,
-        max_retries=6,
+        max_retries=max_retries,
     )
+
+
 def create_groq_services(
     *,
     document_search: Callable[[str], dict[str, Any]],
@@ -169,7 +178,6 @@ def create_groq_services(
     answer_model = chat_model.with_structured_output(
         StructuredAnswer, method="json_schema"
     )
-
     def select_tools(question: str) -> list[str]:
         prompt = (
             "Choose only the tools needed for the user's request. "
