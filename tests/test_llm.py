@@ -28,7 +28,8 @@ class FakeRunnable:
 
 
 class FakeChatModel:
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, method=None):
+        assert method == "json_schema"  # tool calling gave 502s
         return FakeRunnable(schema)
 
 
