@@ -191,8 +191,21 @@ The web page is in `ui/streamlit_app.py`. It sends the question to the FastAPI b
 
 1. Install the packages: `pip install -r requirements.txt`
 2. Copy `.env.example` to `.env`. `API_BASE_URL` is the address of the FastAPI server (default `http://127.0.0.1:8000`).
-3. Start the FastAPI backend on that address. The page needs two endpoints: `GET /health` and `POST /api/chat`. They are not implemented yet, so until then the page shows "Not connected".
+3. Start the FastAPI backend on that address (see "Run the assistant" below). The page needs two endpoints: `GET /health` and `POST /api/chat`. Until the backend is running and ready, the page shows "Not connected".
 4. From the repository root, run: `streamlit run ui/streamlit_app.py`
 5. Open the address that Streamlit prints (normally http://localhost:8501).
 
 The tests for the page use a fake backend, so they run without FastAPI or Groq: `pytest tests/test_streamlit_app.py tests/test_api_client.py`
+
+## Run the assistant
+
+1. Set up: see "Set up" above, and put your own `GROQ_API_KEY` in `.env`.
+2. Build the data (once, and again when documents change):
+   ```bash
+   python scripts/ingest_documents.py
+   python scripts/build_index.py
+   ```
+3. Start the backend (terminal 1, from the repository root):
+   `uvicorn serendib_assistant.api:app --app-dir src --port 8000`
+4. Start the page (terminal 2): `streamlit run ui/streamlit_app.py`
+5. Check it: `python scripts/smoke_test.py`
