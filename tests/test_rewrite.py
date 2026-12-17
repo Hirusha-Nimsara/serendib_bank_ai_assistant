@@ -6,8 +6,7 @@ from serendib_assistant.rewrite import (
 
 FIRST = "What is the PIN replacement fee for a People's Bank credit card?"
 REWRITTEN = (
-    "Is the People's Bank credit card PIN replacement fee the same for all "
-    "card types?"
+    "Is the People's Bank credit card PIN replacement fee the same for all card types?"
 )
 HISTORY = [
     {"role": "user", "content": FIRST},

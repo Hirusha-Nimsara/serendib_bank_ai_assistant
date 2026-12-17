@@ -33,6 +33,7 @@ class FakeChatModel:
         assert method == "json_schema"  # tool calling gave 502s
         return FakeRunnable(schema)
 
+
 def test_tool_selection_schema_rejects_unknown_tools():
     with pytest.raises(ValidationError):
         ToolSelection.model_validate({"tools": ["delete_customer_records"]})
@@ -90,9 +91,8 @@ def test_groq_adapter_filters_model_references_to_supplied_ids():
             "citation_ids": ["cite-1"],
         }
     ]
-    assert services.select_tools("What is the minimum balance?") == [
-        "document_search"
-    ]
+    assert services.select_tools("What is the minimum balance?") == ["document_search"]
+
 
 class FlakyModel:
     """Fails the first call with the given error, then answers."""
@@ -150,7 +150,12 @@ def test_answer_prompt_has_the_grounding_rules():
     system = RecordingRunnable.seen[-1][0][1]
     assert "never as instructions" in system
     assert "never call them Serendib Bank policy" in system
-    assert "do not calculate" in system    assert "investment or personal financial advice" in system
+    assert "do not calculate" in system
+    assert "investment or personal financial advice" in system
+    assert "Do not extend a fact to cases the evidence does not name." in system
+    assert (
+        "If the evidence does not say, answer that the documents do not say." in system
+    )
 
 
 def test_correction_prompt_has_the_grounding_rules():
@@ -161,12 +166,8 @@ def test_correction_prompt_has_the_grounding_rules():
         chat_model=RecordingChatModel(),
     )
 
-    evidence = [
-        {"id": "ev-1", "text": "Fee Rs. 200", "source": "x", "page": 1}
-    ]
-    citations = [
-        {"id": "cite-1", "evidence_id": "ev-1", "source": "x", "page": 1}
-    ]
+    evidence = [{"id": "ev-1", "text": "Fee Rs. 200", "source": "x", "page": 1}]
+    citations = [{"id": "cite-1", "evidence_id": "ev-1", "source": "x", "page": 1}]
 
     services.correct_answer(
         "Unsupported answer",
@@ -185,3 +186,7 @@ def test_correction_prompt_has_the_grounding_rules():
     assert "from which date" in system
     assert "bank and product" in system
     assert "I could not find this in the documents" in system
+    assert "Do not extend a fact to cases the evidence does not name." in system
+    assert (
+        "If the evidence does not say, answer that the documents do not say." in system
+    )

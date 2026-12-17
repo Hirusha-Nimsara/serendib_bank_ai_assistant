@@ -54,13 +54,9 @@ def _clean_answer(
     citations: list[dict[str, Any]],
 ) -> dict[str, Any]:
     parsed = _model_dump(StructuredAnswer, value)
-    evidence_ids = {
-        str(item["id"]) for item in evidence if item.get("id") is not None
-    }
+    evidence_ids = {str(item["id"]) for item in evidence if item.get("id") is not None}
     citation_by_id = {
-        str(item["id"]): item
-        for item in citations
-        if item.get("id") is not None
+        str(item["id"]): item for item in citations if item.get("id") is not None
     }
 
     claims: list[dict[str, Any]] = []
@@ -72,8 +68,7 @@ def _clean_answer(
             item
             for item in claim["citation_ids"]
             if item in citation_by_id
-            and str(citation_by_id[item].get("evidence_id", ""))
-            in valid_evidence_ids
+            and str(citation_by_id[item].get("evidence_id", "")) in valid_evidence_ids
         ]
         claims.append(
             {
@@ -84,6 +79,7 @@ def _clean_answer(
         )
 
     return {"answer": parsed["answer"], "claims": claims}
+
 
 # gpt-oss-20b on Groq sometimes breaks the output format, even in json_schema
 # mode (for example "Tool choice is none, but model called a tool"). Groq
@@ -124,7 +120,9 @@ GROUNDING_RULES = (
     "Answer only if the evidence is about the bank and product in the "
     "question. There are no Serendib Bank product documents, so for a "
     "question about Serendib Bank's own products, rates or fees, return "
-    "exactly 'I could not find this in the documents'."
+    "exactly 'I could not find this in the documents'. "
+    "Do not extend a fact to cases the evidence does not name. "
+    "If the evidence does not say, answer that the documents do not say."
 )
 
 
@@ -178,6 +176,7 @@ def create_groq_services(
     answer_model = chat_model.with_structured_output(
         StructuredAnswer, method="json_schema"
     )
+
     def select_tools(question: str) -> list[str]:
         prompt = (
             "Choose only the tools needed for the user's request. "
@@ -192,8 +191,7 @@ def create_groq_services(
             "Never select any other tool. Return no more than three tools."
         )
         raw = invoke_with_one_retry(
-            tool_selector,
-            [("system", prompt), ("human", question)]
+            tool_selector, [("system", prompt), ("human", question)]
         )
         return _model_dump(ToolSelection, raw)["tools"]
 
@@ -217,8 +215,7 @@ def create_groq_services(
             "evidence_ids. Never invent or alter identifiers or citation "
             "metadata. If the supplied material does not answer the question, "
             "return exactly 'I could not find this in the documents' and an "
-            "empty claims list. "
-            + GROUNDING_RULES
+            "empty claims list. " + GROUNDING_RULES
         )
         context = {
             "question": question,
@@ -231,7 +228,7 @@ def create_groq_services(
             [
                 ("system", system),
                 ("human", json.dumps(context, ensure_ascii=False, default=str)),
-            ]
+            ],
         )
         return _clean_answer(raw, evidence=evidence, citations=citations)
 
@@ -254,8 +251,7 @@ def create_groq_services(
             "and citation_ids. Citation evidence_id must match a claim's "
             "evidence_ids. If the material cannot support a corrected answer, "
             "return exactly 'I could not find this in the documents' and an "
-            "empty claims list. "
-            + GROUNDING_RULES
+            "empty claims list. " + GROUNDING_RULES
         )
         context = {
             "previous_answer": answer,
@@ -269,7 +265,7 @@ def create_groq_services(
             [
                 ("system", system),
                 ("human", json.dumps(context, ensure_ascii=False, default=str)),
-            ]
+            ],
         )
         return _clean_answer(raw, evidence=evidence, citations=citations)
 
