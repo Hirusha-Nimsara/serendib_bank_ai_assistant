@@ -5,6 +5,7 @@ from serendib_assistant.llm import (
     StructuredAnswer,
     ToolSelection,
     create_groq_services,
+    invoke_with_one_retry,
 )
 
 
@@ -93,3 +94,33 @@ def test_groq_adapter_filters_model_references_to_supplied_ids():
     assert services.select_tools("What is the minimum balance?") == [
         "document_search"
     ]
+
+
+class FlakyModel:
+    """Fails the first call with the given error, then answers."""
+
+    def __init__(self, error):
+        self.error = error
+        self.calls = 0
+
+    def invoke(self, messages):
+        self.calls += 1
+        if self.calls == 1:
+            raise self.error
+        return {"tools": ["document_search"]}
+
+
+def test_a_groq_format_error_is_tried_once_more():
+    error = ValueError("Error code: 400 - {'code': 'tool_use_failed'}")
+    model = FlakyModel(error)
+
+    assert invoke_with_one_retry(model, []) == {"tools": ["document_search"]}
+    assert model.calls == 2
+
+
+def test_other_errors_are_not_tried_again():
+    model = FlakyModel(RuntimeError("Invalid API key"))
+
+    with pytest.raises(RuntimeError):
+        invoke_with_one_retry(model, [])
+    assert model.calls == 1

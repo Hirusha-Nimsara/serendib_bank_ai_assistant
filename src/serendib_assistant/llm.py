@@ -86,6 +86,29 @@ def _clean_answer(
     return {"answer": parsed["answer"], "claims": claims}
 
 
+# gpt-oss-20b on Groq sometimes breaks the output format, even in json_schema
+# mode (for example "Tool choice is none, but model called a tool"). Groq
+# returns 400, which the client does not retry. The same request almost always
+# works the second time (real runs, 17 Dec), so we try exactly once more.
+FORMAT_ERRORS = (
+    "tool_use_failed",
+    "json_validate_failed",
+    "Unknown tool type",
+    "Invalid json output",
+    "Failed to parse",
+)
+
+
+def invoke_with_one_retry(model: Any, messages: list[Any]) -> Any:
+    """Call the model; on a format error only, call it one more time."""
+    try:
+        return model.invoke(messages)
+    except Exception as exc:
+        if not any(text in str(exc) for text in FORMAT_ERRORS):
+            raise
+        return model.invoke(messages)
+
+
 def create_groq_services(
     *,
     document_search: Callable[[str], dict[str, Any]],
@@ -137,7 +160,8 @@ def create_groq_services(
             "is an information request, not permission to record one. "
             "Never select any other tool. Return no more than three tools."
         )
-        raw = tool_selector.invoke(
+        raw = invoke_with_one_retry(
+            tool_selector,
             [("system", prompt), ("human", question)]
         )
         return _model_dump(ToolSelection, raw)["tools"]
@@ -170,7 +194,8 @@ def create_groq_services(
             "graph_facts": graph_facts,
             "available_citations": citations,
         }
-        raw = answer_model.invoke(
+        raw = invoke_with_one_retry(
+            answer_model,
             [
                 ("system", system),
                 ("human", json.dumps(context, ensure_ascii=False, default=str)),
@@ -206,7 +231,8 @@ def create_groq_services(
             "graph_facts": graph_facts,
             "available_citations": citations,
         }
-        raw = answer_model.invoke(
+        raw = invoke_with_one_retry(
+            answer_model,
             [
                 ("system", system),
                 ("human", json.dumps(context, ensure_ascii=False, default=str)),
