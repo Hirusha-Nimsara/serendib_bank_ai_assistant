@@ -70,6 +70,41 @@ def with_previous_question(message: str, history: list[dict[str, str]] | None) -
     return f"Previous question: {previous[-1]}\nFollow-up question: {message}"
 
 
+# Products and banks a question can name. If the question names one and none of
+# the passages the answer cites mentions it, the answer is about something else
+# (for example a credit card rate given for a personal loan question).
+_PRODUCTS = {
+    "loan": r"loans?",
+    "leasing": r"leas(?:e|es|ing)",
+    "pawning": r"pawn(?:ing)?",
+    "mortgage": r"mortgages?",
+    "credit card": r"credit[- ]cards?",
+    "debit card": r"debit[- ]cards?",
+    "fixed deposit": r"fixed[- ]deposits?",
+    "savings": r"savings?",
+    "current account": r"current accounts?",
+    "overdraft": r"overdrafts?",
+}
+_BANKS = {
+    "Serendib Bank": r"serendib",
+    "People's Bank": r"people'?s bank",
+    "DFCC Bank": r"dfcc",
+    "Amana Bank": r"amana",
+    "MCB Bank": r"\bmcb\b",
+    "HNB": r"\bhnb\b|hatton national",
+}
+
+
+def unsupported_topic(question: str, cited_texts: list[str]) -> str | None:
+    """Return a product or bank the question names but no cited passage mentions."""
+    evidence = " ".join(cited_texts).lower()
+    for name, pattern in {**_PRODUCTS, **_BANKS}.items():
+        regex = re.compile(rf"\b(?:{pattern})\b", re.IGNORECASE)
+        if regex.search(question) and not regex.search(evidence):
+            return name
+    return None
+
+
 def simple_answer_function() -> AnswerFunction:
     """Checkpoint 1 version: hybrid search + Groq answer, no graph, no actions.
 
@@ -108,6 +143,16 @@ def simple_answer_function() -> AnswerFunction:
         ]
         tools = [{"name": name, "status": "ok", "summary": ""}
                  for name in result.get("tool_plan", [])]
+        used_evidence = {eid for claim in result.get("claims", [])
+                         for eid in claim.get("evidence_ids", [])}
+        cited_texts = [
+            " ".join(str(e.get(k) or "") for k in ("title", "publisher", "text"))
+            for e in result.get("evidence", []) if e.get("id") in used_evidence
+        ]
+        missing = unsupported_topic(message, cited_texts)
+        if text != REFUSAL_MESSAGE and missing:
+            logger.info("Refused: the cited passages do not mention %s.", missing)
+            text = REFUSAL_MESSAGE
         if result.get("complaint_confirmation_required"):
             text = "Recording complaints is not connected yet."
         if text == REFUSAL_MESSAGE:

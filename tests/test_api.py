@@ -136,3 +136,45 @@ def test_checkpoint1_follow_up_gets_the_previous_question():
     new_question = "What is the interest rate for a personal loan?"
     assert with_previous_question(new_question, history) == new_question
     assert with_previous_question("Is it free?", []) == "Is it free?"
+
+
+def test_answer_about_another_product_or_bank_is_refused():
+    from serendib_assistant.api import unsupported_topic
+
+    card = ["People's Bank Credit Card Tariff. Interest rate 28% per annum."]
+    loan_question = "What is Serendib Bank's interest rate for a 5-year personal loan?"
+    assert unsupported_topic(loan_question, card) is not None
+    pin_question = "What is the PIN replacement fee for a People's Bank credit card?"
+    assert unsupported_topic(pin_question, card) is None
+    assert unsupported_topic("Is it the same for all card types?", card) is None
+    assert unsupported_topic("What is the DFCC savings rate?", card) is not None
+
+
+def test_checkpoint1_version_refuses_an_answer_about_another_product(monkeypatch):
+    from serendib_assistant import api
+    from serendib_assistant.agent import AgentServices
+
+    evidence = {"evidence": [{"id": "c1", "text": "Credit card interest 28% p.a.",
+                              "source": "s", "page": 1, "title": "Card tariff"}],
+                "citations": [{"id": "k1", "evidence_id": "c1", "source": "s",
+                               "page": 1, "title": "Card tariff"}]}
+    answer = {"answer": "The interest rate is 28% p.a.",
+              "claims": [{"text": "The interest rate is 28% p.a.",
+                          "evidence_ids": ["c1"], "citation_ids": ["k1"]}]}
+
+    def fake_services(document_search, knowledge_graph_query, record_complaint):
+        return AgentServices(
+            select_tools=lambda q: ["document_search"],
+            document_search=document_search,
+            knowledge_graph_query=knowledge_graph_query,
+            generate_answer=lambda *args: answer,
+            correct_answer=lambda *args: answer,
+            record_complaint=record_complaint,
+        )
+
+    monkeypatch.setattr("serendib_assistant.retrieval.service.create_document_search",
+                        lambda: (lambda q: evidence))
+    monkeypatch.setattr("serendib_assistant.llm.create_groq_services", fake_services)
+    reply = api.simple_answer_function()("What is the rate for a personal loan?")
+    assert reply["answer"] == "I could not find this in the documents"
+    assert reply["sources"] == []
