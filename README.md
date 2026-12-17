@@ -204,7 +204,6 @@ The tests for the page use a fake backend, so they run without FastAPI or Groq: 
    ```bash
    python scripts/ingest_documents.py
    python scripts/build_index.py
-   python scripts/build_graph.py   # only after the knowledge graph is merged
    ```
 3. Start the backend (terminal 1, from the repository root):
    `uvicorn serendib_assistant.api:app --app-dir src --port 8000`
