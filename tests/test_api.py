@@ -178,3 +178,13 @@ def test_checkpoint1_version_refuses_an_answer_about_another_product(monkeypatch
     reply = api.simple_answer_function()("What is the rate for a personal loan?")
     assert reply["answer"] == "I could not find this in the documents"
     assert reply["sources"] == []
+
+
+def test_greeting_serendib_is_not_refused():
+    from serendib_assistant.api import unsupported_topic
+
+    jana_jaya = ["People's Bank JANA JAYA Savings Product. Minimum balance Rs. 500."]
+    greeting = "Hi Serendib! What is the minimum balance for a Jana Jaya savings?"
+    assert unsupported_topic(greeting, jana_jaya) is None
+    loan = "What is Serendib Bank's interest rate for a 5-year personal loan?"
+    assert unsupported_topic(loan, jana_jaya) is not None

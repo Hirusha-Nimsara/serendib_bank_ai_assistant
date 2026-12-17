@@ -23,8 +23,10 @@ import re
 import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Any, Literal
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -86,7 +88,7 @@ _PRODUCTS = {
     "overdraft": r"overdrafts?",
 }
 _BANKS = {
-    "Serendib Bank": r"serendib",
+    "Serendib Bank": r"serendib\s+bank",
     "People's Bank": r"people'?s bank",
     "DFCC Bank": r"dfcc",
     "Amana Bank": r"amana",
@@ -122,15 +124,10 @@ def simple_answer_function() -> AnswerFunction:
     def no_write(payload: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("The complaint action is not connected yet.")
 
-    search = create_document_search()
-    last_search: dict[str, Any] = {}
-
-    def document_search(question: str) -> dict[str, Any]:
-        # Remember the last result, so the pre-check below and the agent
-        # search only once for the same question.
-        if last_search.get("question") != question:
-            last_search.update(question=question, result=search(question))
-        return last_search["result"]
+    load_dotenv()  # the search settings in .env, the same ones build_index.py uses
+    # Cache by question, so the pre-check below and the agent search only once.
+    # lru_cache is thread-safe: requests never see another question's passages.
+    document_search = lru_cache(maxsize=64)(create_document_search())
 
     graph = build_agent(create_groq_services(
         document_search=document_search,
