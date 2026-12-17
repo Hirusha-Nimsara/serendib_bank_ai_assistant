@@ -14,6 +14,9 @@ venv/
 data/raw/
 data/processed/
 chroma_db/
+# Built by scripts: the knowledge graph, the app database, traces
+data/kg/serendib.ttl
+data/traces/
 # Temporary files written before a safe rename
 *.tmp
 *.faiss
