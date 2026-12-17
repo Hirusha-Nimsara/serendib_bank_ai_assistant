@@ -39,8 +39,6 @@ AnswerFunction = Callable[..., dict[str, Any]]
 Rewriter = Callable[[str, list[dict[str, str]] | None], str]
 MAX_TURNS = 10  # messages kept per conversation (5 questions and 5 answers)
 MAX_CONVERSATIONS = 200  # newest conversations kept in memory; older ones dropped
-MAX_FOLLOW_UP_WORDS = 12  # a follow-up is a short question
-MAX_TOPIC_CHARS = 200  # how much of the earlier question is added to a follow-up
 
 
 class ChatAction(BaseModel):
@@ -63,53 +61,11 @@ class ChatResponse(BaseModel):
 
 
 # ------------------------------------------------------------- follow-ups ----
-# TEMPORARY: a Checkpoint 1 stand-in for rewrite.py (#9). When rewrite.py is
-# merged, load_rewriter() uses it instead.
-_FOLLOW_UP_START = re.compile(
-    r"^\s*(what about|how about|and for|and what|and the|what if)\b", re.IGNORECASE
-)
-_FOLLOW_UP_WORD = re.compile(r"\b(it|its|same|those|these|they|them)\b", re.IGNORECASE)
-
-
-def is_follow_up(message: str) -> bool:
-    """A short question that points back ("Is it the same...?", "What about gold?")."""
-    if len(message.split()) >= MAX_FOLLOW_UP_WORDS:
-        return False
-    return bool(_FOLLOW_UP_START.search(message) or _FOLLOW_UP_WORD.search(message))
-
-
-def with_previous_question(message: str, history: list[dict[str, str]] | None) -> str:
-    """Add the earlier stand-alone question to a follow-up.
-
-    "Is it the same for all card types?" means nothing on its own. The topic is
-    the last user message that was NOT itself a follow-up, so a third question
-    in a row still gets the first one. The follow-up goes first, so a long
-    earlier question cannot push it past what the embedding model reads.
-    """
-    if not is_follow_up(message):
-        return message
-    for item in reversed(history or []):
-        content = item.get("content", "")
-        if item.get("role") == "user" and content and not is_follow_up(content):
-            return f"{message}\nEarlier question: {content[:MAX_TOPIC_CHARS]}"
-    return message
-
-
 def load_rewriter() -> Rewriter:
-    """rewrite.py (#9) if it is merged, else with_previous_question.
+    """Create the grounded-answer follow-up question rewriter."""
+    from serendib_assistant.rewrite import make_question_rewriter
 
-    rewrite.py gives make_question_rewriter(chat_model), which returns
-    rewrite_question(question, history) -> a stand-alone question.
-    """
-    try:
-        from serendib_assistant.rewrite import make_question_rewriter
-    except ModuleNotFoundError as exc:
-        if exc.name != "serendib_assistant.rewrite":
-            raise
-        return with_previous_question
-    from serendib_assistant.llm import create_chat_model
-
-    return make_question_rewriter(create_chat_model())
+    return make_question_rewriter()
 
 
 # ------------------------------------------------------------ scope check ----

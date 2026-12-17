@@ -1,3 +1,4 @@
+
 """Tests for the FastAPI backend with a fake assistant (no models, no Groq)."""
 
 import sys
@@ -11,9 +12,7 @@ from serendib_assistant.agent import AgentServices
 from serendib_assistant.api import (
     bank_patterns,
     create_app,
-    is_follow_up,
     unsupported_topic,
-    with_previous_question,
 )
 
 REFUSAL = "I could not find this in the documents"
@@ -192,71 +191,19 @@ HISTORY = [
 ]
 
 
-def test_follow_up_gets_the_earlier_question_after_it():
-    joined = with_previous_question("Is it the same for all card types?", HISTORY)
-    assert joined.startswith("Is it the same for all card types?")
-    assert "PIN replacement fee" in joined
-    assert with_previous_question("Is it free?", []) == "Is it free?"
-
-
-def test_follow_ups_chain_back_to_the_first_question():
-    history = HISTORY + [
-        {"role": "user", "content": "Is it the same for all card types?"},
-        {"role": "assistant", "content": "Yes."},
-    ]
-    joined = with_previous_question(
-        "Does it also apply to supplementary cards?", history
-    )
-    assert "PIN replacement fee" in joined
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "What about gold cards?",
-        "And for the Platinum card?",
-        "How about DFCC?",
-        "Is it the same for all card types?",
-    ],
-)
-def test_short_questions_that_point_back_are_follow_ups(message):
-    assert is_follow_up(message)
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "How do I report that my card was stolen?",
-        "What is this Jana Jaya account?",
-        "What is the interest rate for a personal loan?",
-        "Can you tell me whether it is possible to close my savings account early "
-        "without paying a fee?",
-    ],
-)
-def test_new_questions_are_not_follow_ups(message):
-    assert not is_follow_up(message)
-
-
 def test_rewrite_py_is_used_when_it_is_merged(monkeypatch):
-    models = []
+    calls = []
 
-    def make_question_rewriter(chat_model):
-        models.append(chat_model)
+    def make_question_rewriter():
+        calls.append(True)
         return lambda question, history: f"rewritten: {question}"
 
     rewrite = types.ModuleType("serendib_assistant.rewrite")
     rewrite.make_question_rewriter = make_question_rewriter
     monkeypatch.setitem(sys.modules, "serendib_assistant.rewrite", rewrite)
-    monkeypatch.setattr(
-        "serendib_assistant.llm.create_chat_model", lambda: "groq", raising=False
-    )
+
     assert api.load_rewriter()("Same for gold?", []) == "rewritten: Same for gold?"
-    assert models == ["groq"]
-
-
-def test_without_rewrite_py_the_checkpoint1_rewriter_is_used(monkeypatch):
-    monkeypatch.setitem(sys.modules, "serendib_assistant.rewrite", None)
-    assert api.load_rewriter() is with_previous_question
+    assert calls == [True]
 
 
 # ----------------------------------------------------------- scope check ----
@@ -311,7 +258,9 @@ def fail_if_called(*args, **kwargs):
     raise AssertionError("The language model should not be called.")
 
 
-def checkpoint1(monkeypatch, evidence, answer, tools=("document_search",)):
+def checkpoint1(
+    monkeypatch, evidence, answer, tools=("document_search",), rewriter=None
+):
     """simple_answer_function() with a fake search and a fake model."""
     calls = []
 
@@ -335,7 +284,11 @@ def checkpoint1(monkeypatch, evidence, answer, tools=("document_search",)):
     monkeypatch.setattr("serendib_assistant.llm.create_groq_services", fake_services)
     monkeypatch.setattr(api, "_institutions_in_chunks", lambda: [])
     # No Groq in tests, also when rewrite.py (#40) is merged.
-    monkeypatch.setattr(api, "load_rewriter", lambda: with_previous_question)
+    monkeypatch.setattr(
+        api,
+        "load_rewriter",
+        lambda: rewriter or (lambda question, history: question),
+    )
     return api.simple_answer_function(), calls
 
 
@@ -403,3 +356,24 @@ def test_checkpoint1_complaint_is_not_blocked_by_the_scope_check(monkeypatch):
     reply = ask("I want to complain to Serendib Bank about my card")
     assert reply["answer"] == "Recording complaints is not connected yet."
     assert reply["tool_calls"][0]["status"] == "not connected"
+
+
+def test_api_search_uses_rewritten_follow_up(monkeypatch):
+    received = []
+
+    def fake_rewriter(question, history):
+        received.append((question, history))
+        return "What is the fee?"
+
+    ask, calls = checkpoint1(
+        monkeypatch,
+        FEE,
+        FEE_ANSWER,
+        rewriter=fake_rewriter,
+    )
+
+    reply = ask("Is it the same?", history=HISTORY)
+
+    assert received == [("Is it the same?", HISTORY)]
+    assert calls == ["What is the fee?"]
+    assert reply["answer"] == "The fee is Rs. 200."
