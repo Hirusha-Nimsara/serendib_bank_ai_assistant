@@ -117,8 +117,12 @@ def create_groq_services(
             temperature=0,
         )
 
-    tool_selector = chat_model.with_structured_output(ToolSelection)
-    answer_model = chat_model.with_structured_output(StructuredAnswer)
+    tool_selector = chat_model.with_structured_output(
+        ToolSelection, method="json_schema"
+    )
+    answer_model = chat_model.with_structured_output(
+        StructuredAnswer, method="json_schema"
+    )
 
     def select_tools(question: str) -> list[str]:
         prompt = (

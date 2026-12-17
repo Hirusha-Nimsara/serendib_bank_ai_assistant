@@ -28,7 +28,7 @@ class FakeRunnable:
 
 
 class FakeChatModel:
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, **kwargs):
         return FakeRunnable(schema)
 
 
