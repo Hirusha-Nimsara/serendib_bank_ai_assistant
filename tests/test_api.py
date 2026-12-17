@@ -238,10 +238,25 @@ def test_new_questions_are_not_follow_ups(message):
 
 
 def test_rewrite_py_is_used_when_it_is_merged(monkeypatch):
+    models = []
+
+    def make_question_rewriter(chat_model):
+        models.append(chat_model)
+        return lambda question, history: f"rewritten: {question}"
+
     rewrite = types.ModuleType("serendib_assistant.rewrite")
-    rewrite.rewrite_question = lambda message, history: "rewritten"
+    rewrite.make_question_rewriter = make_question_rewriter
     monkeypatch.setitem(sys.modules, "serendib_assistant.rewrite", rewrite)
-    assert api.load_rewriter()("anything", []) == "rewritten"
+    monkeypatch.setattr(
+        "serendib_assistant.llm.create_chat_model", lambda: "groq", raising=False
+    )
+    assert api.load_rewriter()("Same for gold?", []) == "rewritten: Same for gold?"
+    assert models == ["groq"]
+
+
+def test_without_rewrite_py_the_checkpoint1_rewriter_is_used(monkeypatch):
+    monkeypatch.setitem(sys.modules, "serendib_assistant.rewrite", None)
+    assert api.load_rewriter() is with_previous_question
 
 
 # ----------------------------------------------------------- scope check ----
@@ -319,6 +334,8 @@ def checkpoint1(monkeypatch, evidence, answer, tools=("document_search",)):
     )
     monkeypatch.setattr("serendib_assistant.llm.create_groq_services", fake_services)
     monkeypatch.setattr(api, "_institutions_in_chunks", lambda: [])
+    # No Groq in tests, also when rewrite.py (#40) is merged.
+    monkeypatch.setattr(api, "load_rewriter", lambda: with_previous_question)
     return api.simple_answer_function(), calls
 
 

@@ -96,14 +96,20 @@ def with_previous_question(message: str, history: list[dict[str, str]] | None) -
 
 
 def load_rewriter() -> Rewriter:
-    """rewrite.py's rewrite_question(message, history) if merged, else ours."""
+    """rewrite.py (#9) if it is merged, else with_previous_question.
+
+    rewrite.py gives make_question_rewriter(chat_model), which returns
+    rewrite_question(question, history) -> a stand-alone question.
+    """
     try:
-        from serendib_assistant.rewrite import rewrite_question
+        from serendib_assistant.rewrite import make_question_rewriter
     except ModuleNotFoundError as exc:
         if exc.name != "serendib_assistant.rewrite":
             raise
         return with_previous_question
-    return rewrite_question
+    from serendib_assistant.llm import create_chat_model
+
+    return make_question_rewriter(create_chat_model())
 
 
 # ------------------------------------------------------------ scope check ----
@@ -247,7 +253,7 @@ def simple_answer_function() -> AnswerFunction:
     def answer(message: str, history=None, action=None) -> dict[str, Any]:
         if action:
             return {"answer": "Actions are not connected yet.", "tool_calls": []}
-        question = rewrite(message, history)
+        question = rewrite(message, list(history or []))
         # A complaint is not a document question, so the scope check is skipped.
         check_scope = not _COMPLAINT.search(message)
 
