@@ -122,8 +122,18 @@ def simple_answer_function() -> AnswerFunction:
     def no_write(payload: dict[str, Any]) -> dict[str, Any]:
         raise RuntimeError("The complaint action is not connected yet.")
 
+    search = create_document_search()
+    last_search: dict[str, Any] = {}
+
+    def document_search(question: str) -> dict[str, Any]:
+        # Remember the last result, so the pre-check below and the agent
+        # search only once for the same question.
+        if last_search.get("question") != question:
+            last_search.update(question=question, result=search(question))
+        return last_search["result"]
+
     graph = build_agent(create_groq_services(
-        document_search=create_document_search(),
+        document_search=document_search,
         knowledge_graph_query=no_graph,
         record_complaint=no_write,
     ))
@@ -132,6 +142,17 @@ def simple_answer_function() -> AnswerFunction:
         if action:
             return {"answer": "Actions are not connected yet.", "tool_calls": []}
         question = with_previous_question(message, history)
+        # Pre-check: if no passage found mentions the product or bank asked
+        # about, refuse now, without calling the language model at all.
+        found = document_search(question).get("evidence") or []
+        found_texts = [
+            " ".join(str(e.get(k) or "") for k in ("title", "publisher", "text"))
+            for e in found
+        ]
+        if unsupported_topic(message, found_texts):
+            return {"answer": REFUSAL_MESSAGE, "sources": [], "pending_action": None,
+                    "tool_calls": [{"name": "document_search", "status": "ok",
+                                    "summary": "No passage covers this question."}]}
         result = run_agent(graph, {"question": question})
         text = result.get("final_answer") or REFUSAL_MESSAGE
         used = {cid for claim in result.get("claims", [])
