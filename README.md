@@ -197,10 +197,27 @@ The web page is in `ui/streamlit_app.py`. It sends the question to the FastAPI b
 
 The tests for the page use a fake backend, so they run without FastAPI or Groq: `pytest tests/test_streamlit_app.py tests/test_api_client.py`
 
-## Run the assistant
+## 13. Set up (once)
 
-1. Set up: see "Set up" above, and put your own `GROQ_API_KEY` in `.env`.
-2. Build the data (once, and again when documents change):
+You need Python 3.12, Git and an internet connection. From a terminal:
+
+```bash
+git clone https://github.com/serendib-assist-team/serendib_bank_ai_assistant.git
+cd serendib_bank_ai_assistant
+python3.12 -m venv .venv          # Windows: py -3.12 -m venv .venv
+source .venv/bin/activate         # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env              # Windows: copy .env.example .env
+```
+
+Open `.env` and put your own Groq key after `GROQ_API_KEY=` (a free key from https://console.groq.com/keys). Leave the other lines as they are. Never commit `.env`.
+
+The first run downloads the embedding model and the reranking model from Hugging Face, so it needs the internet.
+
+## 14. Run the assistant
+
+1. Set up: see section 13.
+2. Build the data (once, and again when documents change). The real documents are not in git: see section 11.
    ```bash
    python scripts/ingest_documents.py
    python scripts/build_index.py
@@ -209,3 +226,5 @@ The tests for the page use a fake backend, so they run without FastAPI or Groq: 
    `uvicorn serendib_assistant.api:app --app-dir src --port 8000`
 4. Start the page (terminal 2): `streamlit run ui/streamlit_app.py`
 5. Check it: `python scripts/smoke_test.py`
+6. See the hybrid search on its own (keyword results, meaning results, then the combined list):
+   `python scripts/try_search.py "What is the PIN replacement fee for a People's Bank credit card?"`
