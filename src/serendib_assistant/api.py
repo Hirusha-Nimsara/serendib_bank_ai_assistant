@@ -1,399 +1,444 @@
-"""FastAPI backend (R6): the Streamlit page talks to this server.
 
-Run from the repository root (the folder with README.md):
-
-    uvicorn serendib_assistant.api:app --app-dir src --port 8000
-
-Endpoints (contract C5, the same shape as src/serendib_assistant/api_client.py):
-
-    GET  /health    -> {"status": "ok"}, or HTTP 503 while not ready
-    POST /api/chat  -> {"message", "conversation_id", "action"}
-                       returns {"answer", "conversation_id", "sources",
-                                "tool_calls", "pending_action"}
-
-The models and indexes load ONCE when the server starts (that takes a while),
-not on every question. The server keeps each conversation's last messages in
-memory, so follow-up questions can be rewritten.
-"""
+"""FastAPI backend for the Serendib Bank AI Assistant."""
 
 from __future__ import annotations
 
 import logging
 import re
-import uuid
-from collections import OrderedDict
-from collections.abc import Callable, Iterable
-from contextlib import asynccontextmanager
-from functools import lru_cache
-from typing import Any, Literal
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
 
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-logger = logging.getLogger("serendib.api")
+logger = logging.getLogger(__name__)
 
-AnswerFunction = Callable[..., dict[str, Any]]
-Rewriter = Callable[[str, list[dict[str, str]] | None], str]
-MAX_TURNS = 10  # messages kept per conversation (5 questions and 5 answers)
-MAX_CONVERSATIONS = 200  # newest conversations kept in memory; older ones dropped
+CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+ACTION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+PENDING_ACTION_TTL_SECONDS = 300
 
 
-class ChatAction(BaseModel):
-    id: str = Field(min_length=1, max_length=64)
-    decision: Literal["confirm", "cancel"]
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class ChatRequest(BaseModel):
-    message: str = Field(default="", max_length=2000)
+class ComplaintDetails(StrictModel):
+    """Synthetic complaint details displayed before the user confirms."""
+
+    category: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=2000)
+
+
+class Source(StrictModel):
+    title: str = Field(max_length=500)
+    publisher: str = Field(max_length=300)
+    page: int | None = Field(default=None, ge=1)
+    section: str | None = Field(default=None, max_length=500)
+    url: str | None = Field(default=None, max_length=2048)
+
+
+class ToolCall(StrictModel):
+    name: str = Field(min_length=1, max_length=100)
+    status: str = Field(min_length=1, max_length=40)
+    summary: str = Field(max_length=1000)
+
+
+class ChatRequest(StrictModel):
+    """Incoming chat request from the Streamlit frontend."""
+
+    message: str = Field(min_length=1, max_length=4000)
     conversation_id: str | None = Field(default=None, max_length=64)
-    action: ChatAction | None = None
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Message cannot be empty.")
+        return value
+
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value: str | None) -> str | None:
+        if value is not None and not CONVERSATION_ID_RE.fullmatch(value):
+            raise ValueError(
+                "conversation_id must be 1–64 letters, digits, underscores, "
+                "or hyphens and start with a letter or digit."
+            )
+        return value
 
 
-class ChatResponse(BaseModel):
+class ConfirmationRequest(StrictModel):
+    """Confirm a server-issued pending action within its original conversation."""
+
+    pending_action_id: str = Field(min_length=32, max_length=32)
+    conversation_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("pending_action_id")
+    @classmethod
+    def validate_action_id(cls, value: str) -> str:
+        if not ACTION_ID_RE.fullmatch(value):
+            raise ValueError("pending_action_id is invalid.")
+        return value
+
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value: str) -> str:
+        if not CONVERSATION_ID_RE.fullmatch(value):
+            raise ValueError(
+                "conversation_id must be 1–64 letters, digits, underscores, "
+                "or hyphens and start with a letter or digit."
+            )
+        return value
+
+
+class CancellationRequest(StrictModel):
+    """Cancel a pending action belonging to the requesting conversation."""
+
+    pending_action_id: str = Field(min_length=32, max_length=32)
+    conversation_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("pending_action_id")
+    @classmethod
+    def validate_action_id(cls, value: str) -> str:
+        if not ACTION_ID_RE.fullmatch(value):
+            raise ValueError("pending_action_id is invalid.")
+        return value
+
+    @field_validator("conversation_id")
+    @classmethod
+    def validate_conversation_id(cls, value: str) -> str:
+        if not CONVERSATION_ID_RE.fullmatch(value):
+            raise ValueError(
+                "conversation_id must be 1–64 letters, digits, underscores, "
+                "or hyphens and start with a letter or digit."
+            )
+        return value
+
+
+class ChatResponse(StrictModel):
+    """Response returned to the Streamlit frontend."""
+
     answer: str
     conversation_id: str
-    sources: list[dict[str, Any]] = []
-    tool_calls: list[dict[str, Any]] = []
-    pending_action: dict[str, Any] | None = None
+    sources: list[Source] = Field(default_factory=list)
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    confirmation_required: bool = False
+    pending_action_id: str | None = None
+    pending_action: ComplaintDetails | None = None
 
 
-# ------------------------------------------------------------- follow-ups ----
-def load_rewriter() -> Rewriter:
-    """Create the grounded-answer follow-up question rewriter."""
-    from serendib_assistant.rewrite import make_question_rewriter
-
-    return make_question_rewriter()
-
-
-# ------------------------------------------------------------ scope check ----
-# Products and banks a question can name. If the question names one and the
-# passages do not mention it, an answer would be about something else (for
-# example a credit card rate given for a personal loan question). Each entry
-# lists words that mean the same thing.
-PRODUCTS: dict[str, list[str]] = {
-    "loan": [r"loans?", r"(?<!cash )advances?"],
-    "leasing": [r"leas(?:e|es|ing)"],
-    "pawning": [r"pawn(?:ing)?", r"gold loans?"],
-    "housing loan": [r"mortgages?", r"housing loans?", r"home loans?"],
-    "credit card": [r"credit[- ]cards?"],
-    "debit card": [r"debit[- ]cards?"],
-    "fixed deposit": [r"fixed[- ]deposits?", r"term deposits?", r"FDs?"],
-    "savings": [r"savings"],
-    "current account": [r"current accounts?"],
-    "overdraft": [r"overdrafts?"],
-}
-KNOWN_BANKS: dict[str, list[str]] = {
-    "Serendib Bank": [r"serendib\s+bank"],
-    "People's Bank": [r"people[’']?s\s+bank"],
-    "Central Bank of Sri Lanka": [r"central\s+bank(?:\s+of\s+sri\s+lanka)?", r"cbsl"],
-    "DFCC Bank": [r"dfcc"],
-    "Amana Bank": [r"amana"],
-    "MCB Bank": [r"mcb"],
-    "Hatton National Bank": [r"hnb", r"hatton\s+national"],
-    "Commercial Bank": [r"commercial\s+bank", r"combank"],
-    "Bank of Ceylon": [r"bank\s+of\s+ceylon", r"boc"],
-    "Sampath Bank": [r"sampath"],
-    "National Savings Bank": [r"national\s+savings\s+bank", r"nsb"],
-    "Public Bank": [r"public\s+bank"],
-    "Seylan Bank": [r"seylan"],
-    "Nations Trust Bank": [r"nations\s+trust", r"ntb"],
-    "National Development Bank": [r"national\s+development\s+bank", r"ndb"],
-    "Pan Asia Bank": [r"pan\s+asia"],
-}
-_COMPLAINT = re.compile(r"\bcomplain(?:t|ts|ing)?\b", re.IGNORECASE)
+class ConfirmationResponse(StrictModel):
+    answer: str
+    conversation_id: str
+    sources: list[Source] = Field(default_factory=list)
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    confirmation_required: bool = False
+    pending_action_id: str | None = None
 
 
-def _regex(patterns: Iterable[str]) -> re.Pattern[str]:
-    return re.compile(r"\b(?:" + "|".join(patterns) + r")\b", re.IGNORECASE)
+class CancellationResponse(StrictModel):
+    """Response returned after a pending action is cancelled."""
+
+    status: str
+    conversation_id: str
 
 
-def bank_patterns(institutions: Iterable[str] = ()) -> dict[str, list[str]]:
-    """KNOWN_BANKS plus every institution in the chunks that none of them covers."""
-    banks = {name: list(patterns) for name, patterns in KNOWN_BANKS.items()}
-    for name in sorted({i.strip() for i in institutions if i and i.strip()}):
-        if any(_regex(p).search(name) for p in banks.values()):
-            continue
-        words = [re.escape(word).replace("'", "[’']?") for word in name.split()]
-        banks[name] = [r"\s+".join(words)]
-    return banks
+ChatHandler = Callable[[ChatRequest], dict[str, Any]]
+ConfirmationHandler = Callable[[str, ComplaintDetails], dict[str, Any]]
 
 
-def unsupported_topic(
-    question: str,
-    texts: list[str],
-    bank_texts: list[str] | None = None,
-    banks: dict[str, list[str]] | None = None,
-) -> str | None:
-    """Return a product or bank the question names that the passages never mention.
-
-    Products are looked up in `texts` (the passages the answer cites). Banks are
-    looked up in `bank_texts` (all retrieved passages), so an answer that cites a
-    CBSL guideline for a People's Bank question is not refused. Both default to
-    the same list.
-    """
-    product_text = " ".join(texts)
-    bank_text = product_text if bank_texts is None else " ".join(bank_texts)
-    for name, patterns in PRODUCTS.items():
-        regex = _regex(patterns)
-        if regex.search(question) and not regex.search(product_text):
-            return name
-    for name, patterns in (banks or KNOWN_BANKS).items():
-        regex = _regex(patterns)
-        if regex.search(question) and not regex.search(bank_text):
-            return name
-    return None
+class InvalidRequestError(ValueError):
+    """A handler rejected a semantically invalid request (HTTP 400)."""
 
 
-def _passage_text(item: dict[str, Any]) -> str:
-    keys = ("title", "publisher", "institution", "section", "text")
-    return " ".join(str(item.get(key) or "") for key in keys)
+class RateLimitError(RuntimeError):
+    """An upstream service is temporarily rate limited (HTTP 429)."""
 
 
-def _institutions_in_chunks() -> list[str]:
-    """Institutions in the chunk file, or none if it cannot be read."""
-    from serendib_assistant.retrieval.chunks import ChunkFileError, load_chunks
-    from serendib_assistant.retrieval.config import load_config
+class BackendUnavailableError(RuntimeError):
+    """A required backend service is unavailable (HTTP 503)."""
 
-    try:
-        return [chunk.institution for chunk in load_chunks(load_config().chunks_path)]
-    except ChunkFileError:
+
+@dataclass(frozen=True)
+class PendingAction:
+    conversation_id: str
+    details: ComplaintDetails
+    created_at: float
+
+
+def _model_list(model: type[BaseModel], value: Any) -> list[BaseModel]:
+    if value is None:
         return []
+    if not isinstance(value, list):
+        raise ValueError("Expected a list in handler response.")
+    return [model.model_validate(item) for item in value]
 
 
-# ------------------------------------------------------- Checkpoint 1 ask ----
-def simple_answer_function() -> AnswerFunction:
-    """Checkpoint 1 version: hybrid search + Groq answer, no graph, no actions.
+def create_app(
+    chat_handler: ChatHandler | None = None,
+    confirmation_handler: ConfirmationHandler | None = None,
+    *,
+    pending_action_ttl: int = PENDING_ACTION_TTL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> FastAPI:
+    """Create the API application with injectable handlers and volatile state.
 
-    Used only while assistant.py (Part 6) is not merged yet. It uses the
-    LangGraph agent that is already in the repo, with the real document search.
+    Pending proposals are stored in process memory and expire after the
+    configured TTL. No complaint persistence is implemented here.
     """
-    from serendib_assistant.agent import build_agent, run_agent
-    from serendib_assistant.llm import create_groq_services
-    from serendib_assistant.retrieval.service import create_document_search
-    from serendib_assistant.validation import REFUSAL_MESSAGE
 
-    def no_graph(question: str) -> dict[str, Any]:
-        return {"facts": [], "evidence": [], "citations": []}
+    if pending_action_ttl <= 0:
+        raise ValueError("pending_action_ttl must be greater than zero.")
 
-    def no_write(payload: dict[str, Any]) -> dict[str, Any]:
-        raise RuntimeError("The complaint action is not connected yet.")
-
-    load_dotenv()  # the search settings in .env, the same ones build_index.py uses
-    # Cache by question, so the pre-check below and the agent search only once.
-    # lru_cache is thread-safe: requests never see another question's passages.
-    document_search = lru_cache(maxsize=64)(create_document_search())
-    banks = bank_patterns(_institutions_in_chunks())
-    rewrite = load_rewriter()
-
-    graph = build_agent(
-        create_groq_services(
-            document_search=document_search,
-            knowledge_graph_query=no_graph,
-            record_complaint=no_write,
-        )
+    app = FastAPI(
+        title="Serendib Bank AI Assistant API",
+        version="1.0.0",
+        description="Backend API for the university banking assistant project.",
     )
 
-    def refuse(summary: str) -> dict[str, Any]:
-        return {
-            "answer": REFUSAL_MESSAGE,
-            "sources": [],
-            "pending_action": None,
-            "tool_calls": [
-                {"name": "document_search", "status": "ok", "summary": summary}
-            ],
-        }
-
-    def answer(message: str, history=None, action=None) -> dict[str, Any]:
-        if action:
-            return {"answer": "Actions are not connected yet.", "tool_calls": []}
-        question = rewrite(message, list(history or []))
-        # A complaint is not a document question, so the scope check is skipped.
-        check_scope = not _COMPLAINT.search(message)
-
-        # Pre-check: if no passage found mentions the product or bank asked
-        # about, refuse now, without calling the language model at all.
-        found = document_search(question).get("evidence") or []
-        found_texts = [_passage_text(item) for item in found]
-        if check_scope and unsupported_topic(message, found_texts, banks=banks):
-            return refuse(f"{len(found)} passages found; none covers this question.")
-
-        result = run_agent(graph, {"question": question})
-        text = result.get("final_answer") or REFUSAL_MESSAGE
-        claims = result.get("claims", [])
-        used = {cid for claim in claims for cid in claim.get("citation_ids", [])}
-        keys = ("title", "publisher", "page", "section", "url")
-        sources = [
-            {key: c.get(key) for key in keys}
-            for c in result.get("citations", [])
-            if c.get("id") in used
-        ]
-
-        # Post-check: products in the cited passages, banks in all passages.
-        used_evidence = {
-            eid for claim in claims for eid in claim.get("evidence_ids", [])
-        }
-        cited_texts = [
-            _passage_text(item)
-            for item in result.get("evidence", [])
-            if item.get("id") in used_evidence
-        ]
-        missing = check_scope and unsupported_topic(
-            message, cited_texts, bank_texts=found_texts, banks=banks
-        )
-        if text != REFUSAL_MESSAGE and missing:
-            logger.info("Refused: the cited passages do not mention %s.", missing)
-            text = REFUSAL_MESSAGE
-        if result.get("complaint_confirmation_required"):
-            text = "Recording complaints is not connected yet."
-        if text == REFUSAL_MESSAGE:
-            sources = []
-        return {
-            "answer": text,
-            "sources": sources,
-            "tool_calls": _tool_calls(result),
-            "pending_action": None,
-        }
-
-    return answer
-
-
-def _tool_calls(result: dict[str, Any]) -> list[dict[str, Any]]:
-    """One row per tool the agent chose, with what it did."""
-    results = result.get("tool_results") or {}
-    rows = []
-    for name in result.get("tool_plan", []):
-        if name == "document_search":
-            count = len((results.get(name) or {}).get("evidence") or [])
-            rows.append({"name": name, "status": "ok", "summary": f"{count} passages"})
-        elif name == "complaint_record":
-            rows.append(
-                {"name": name, "status": "not connected", "summary": "Nothing saved."}
-            )
-        else:
-            rows.append(
-                {"name": name, "status": "not connected", "summary": "No graph yet."}
-            )
-    if "validation_passed" in result:
-        passed = bool(result.get("validation_passed"))
-        rows.append(
-            {
-                "name": "evidence_validation",
-                "status": "passed" if passed else "failed",
-                "summary": f"penalty score {result.get('penalty_score', 0)}",
-            }
-        )
-    return rows
-
-
-def default_answer_function() -> AnswerFunction:
-    """The full assistant (Part 6) if it is merged, else the Checkpoint 1 version.
-
-    Only a missing project module (a part not merged yet) falls back. A missing
-    library or an error inside a merged assistant.py stops the start-up, and
-    /health shows why.
-    """
-    try:
-        from serendib_assistant.assistant import build_assistant
-    except ModuleNotFoundError as exc:
-        if not (exc.name or "").startswith("serendib_assistant."):
-            raise
-        logger.warning("Using the Checkpoint 1 version (%s).", exc)
-        return simple_answer_function()
-    return build_assistant().ask
-
-
-def _not_ready_hint(error_type: str, error: str) -> str:
-    if error_type in {"ChunkFileError", "IndexNotReadyError", "FileNotFoundError"}:
-        return "Run scripts/ingest_documents.py and scripts/build_index.py."
-    if "GROQ_API_KEY" in error:
-        return "Add your GROQ_API_KEY to .env and restart the server."
-    return "Check the server window for the error."
-
-
-# --------------------------------------------------------------------- app ----
-def create_app(
-    answer_function: AnswerFunction | None = None,
-    loader: Callable[[], AnswerFunction] = default_answer_function,
-) -> FastAPI:
-    """Make the app. Tests pass a fake answer_function; the server loads it."""
-    state: dict[str, Any] = {"answer": answer_function, "error": None, "hint": ""}
-    conversations: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
-        if state["answer"] is None:
-            try:
-                state["answer"] = loader()
-            except Exception as exc:  # for example: index not built, no key
-                state["error"] = f"{type(exc).__name__}: {exc}"
-                state["hint"] = _not_ready_hint(type(exc).__name__, str(exc))
-                logger.error("Assistant not ready: %s", state["error"])
-        yield
-
-    app = FastAPI(title="Serendib Bank AI Assistant", lifespan=lifespan)
-
-    @app.exception_handler(RequestValidationError)
-    async def bad_request(request: Request, exc: RequestValidationError):
-        # A short text the page can show, without repeating the user's input.
-        fields = sorted({".".join(map(str, e["loc"][1:])) for e in exc.errors()})
-        detail = "The request is not valid: " + (", ".join(fields) or "body") + "."
-        return JSONResponse(status_code=422, content={"detail": detail})
+    app.state.chat_handler = chat_handler
+    app.state.confirmation_handler = confirmation_handler
+    app.state.pending_actions = {}
+    app.state.pending_actions_lock = threading.Lock()
+    app.state.pending_action_ttl = pending_action_ttl
+    app.state.clock = clock
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        if state["answer"] is None:
-            raise HTTPException(503, detail=state["error"] or "Still starting.")
+        """Check whether the API process is responding."""
         return {"status": "ok"}
 
     @app.post("/api/chat", response_model=ChatResponse)
     def chat(request: ChatRequest) -> ChatResponse:
-        answer = state["answer"]
-        if answer is None:
-            raise HTTPException(
-                503,
-                detail="The assistant is not ready: "
-                + (state["error"] or "starting").rstrip(".")
-                + ". "
-                + (state["hint"] or "Please wait a moment."),
-            )
-        message = request.message.strip()
-        if not message and request.action is None:
-            raise HTTPException(422, detail="Please type a question.")
+        """Process one chat message using the configured application handler."""
 
-        conversation_id = request.conversation_id or uuid.uuid4().hex
-        history = conversations.setdefault(conversation_id, [])
-        conversations.move_to_end(conversation_id)
-        while len(conversations) > MAX_CONVERSATIONS:
-            conversations.popitem(last=False)  # forget the oldest conversation
-        action = request.action.model_dump() if request.action else None
+        handler = app.state.chat_handler
+
+        if handler is None:
+            raise HTTPException(
+                status_code=503,
+                detail="The chat service is not configured yet.",
+            )
+
         try:
-            reply = answer(message, history=list(history), action=action)
+            result = handler(request)
+
+            if not isinstance(result, dict):
+                raise TypeError("Chat handler must return a dictionary.")
+
+            answer = result.get("answer")
+            if not isinstance(answer, str):
+                raise TypeError("Chat handler must return an answer string.")
+
+            returned_id = result.get("conversation_id")
+            conversation_id = (
+                returned_id
+                if isinstance(returned_id, str) and returned_id
+                else request.conversation_id or str(uuid4())
+            )
+
+            if not CONVERSATION_ID_RE.fullmatch(conversation_id):
+                raise ValueError("Handler returned an invalid conversation ID.")
+
+            confirmation_required = result.get("confirmation_required", False)
+            if not isinstance(confirmation_required, bool):
+                raise ValueError("confirmation_required must be a boolean.")
+
+            action_id = None
+            pending_details = None
+
+            if confirmation_required:
+                if result.get("pending_action_id"):
+                    raise ValueError("Handlers cannot choose pending action IDs.")
+
+                raw_details = result.get("pending_action")
+                if not isinstance(raw_details, dict):
+                    raise ValueError(
+                        "A confirmation response needs exact pending_action details."
+                    )
+
+                pending_details = ComplaintDetails.model_validate(raw_details)
+                action_id = uuid4().hex
+
+                # Remove expired proposals before storing a new one.
+                now = app.state.clock()
+
+                with app.state.pending_actions_lock:
+                    expired_ids = [
+                        existing_id
+                        for existing_id, pending in app.state.pending_actions.items()
+                        if now - pending.created_at >= app.state.pending_action_ttl
+                    ]
+
+                    for expired_id in expired_ids:
+                        del app.state.pending_actions[expired_id]
+
+                    app.state.pending_actions[action_id] = PendingAction(
+                        conversation_id,
+                        pending_details,
+                        now,
+                    )
+
+            return ChatResponse(
+                answer=answer,
+                conversation_id=conversation_id,
+                sources=_model_list(Source, result.get("sources", [])),
+                tool_calls=_model_list(ToolCall, result.get("tool_calls", [])),
+                confirmation_required=confirmation_required,
+                pending_action_id=action_id,
+                pending_action=pending_details,
+            )
+
+        except InvalidRequestError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="The assistant is busy. Please try again shortly.",
+                headers={"Retry-After": "2"},
+            ) from exc
+        except BackendUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="The assistant service is temporarily unavailable.",
+            ) from exc
+        except (ValueError, TypeError) as exc:
+            logger.info("Invalid chat handler response: %s", exc)
+            raise HTTPException(
+                status_code=500,
+                detail="The assistant returned an invalid response.",
+            ) from exc
         except Exception as exc:
-            # Log the details for us; never send a stack trace or key to the page.
             logger.exception("Chat request failed")
             raise HTTPException(
-                502,
-                detail="The assistant could not answer right now (the language "
-                "model may be busy). Please try again in a minute.",
+                status_code=500,
+                detail="The assistant could not process this request.",
             ) from exc
 
-        if message:  # an action-only turn (Confirm/Cancel) is not a chat turn
-            history.append({"role": "user", "content": message})
-            history.append({"role": "assistant", "content": reply.get("answer", "")})
-            del history[:-MAX_TURNS]
+    @app.post("/api/actions/confirm", response_model=ConfirmationResponse)
+    def confirm_action(request: ConfirmationRequest) -> ConfirmationResponse:
+        """Confirm a pending action belonging to the requesting conversation."""
 
-        return ChatResponse(
-            answer=reply.get("answer", ""),
-            conversation_id=conversation_id,
-            sources=reply.get("sources") or [],
-            tool_calls=reply.get("tool_calls") or [],
-            pending_action=reply.get("pending_action"),
+        handler = app.state.confirmation_handler
+
+        if handler is None:
+            raise HTTPException(
+                status_code=503,
+                detail="The confirmation service is not configured yet.",
+            )
+
+        now = app.state.clock()
+
+        with app.state.pending_actions_lock:
+            pending = app.state.pending_actions.get(request.pending_action_id)
+
+            if pending is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Pending action not found.",
+                )
+
+            # Verify conversation ownership before consuming the action.
+            if pending.conversation_id != request.conversation_id:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Pending action not found.",
+                )
+
+            # Expire at the exact TTL boundary.
+            if now - pending.created_at >= app.state.pending_action_ttl:
+                del app.state.pending_actions[request.pending_action_id]
+                raise HTTPException(
+                    status_code=409,
+                    detail="Pending action expired. Submit the request again.",
+                )
+
+            # Consume before calling the handler to prevent replay.
+            del app.state.pending_actions[request.pending_action_id]
+
+        try:
+            result = handler(request.pending_action_id, pending.details)
+
+            if not isinstance(result, dict):
+                raise TypeError("Confirmation handler must return a dictionary.")
+
+            answer = result.get("answer")
+            if not isinstance(answer, str):
+                raise TypeError("Confirmation handler must return an answer string.")
+
+            returned_id = result.get(
+                "conversation_id",
+                pending.conversation_id,
+            )
+
+            if not isinstance(returned_id, str) or not CONVERSATION_ID_RE.fullmatch(
+                returned_id
+            ):
+                raise ValueError(
+                    "Confirmation handler returned invalid conversation ID."
+                )
+
+            return ConfirmationResponse(
+                answer=answer,
+                conversation_id=returned_id,
+                sources=_model_list(Source, result.get("sources", [])),
+                tool_calls=_model_list(ToolCall, result.get("tool_calls", [])),
+            )
+
+        except Exception as exc:
+            logger.exception("Confirmation request failed")
+            raise HTTPException(
+                status_code=500,
+                detail="The assistant could not process this confirmation.",
+            ) from exc
+
+    @app.post("/api/actions/cancel", response_model=CancellationResponse)
+    def cancel_action(request: CancellationRequest) -> CancellationResponse:
+        """Cancel a pending action belonging to the requesting conversation."""
+
+        now = app.state.clock()
+
+        with app.state.pending_actions_lock:
+            pending = app.state.pending_actions.get(request.pending_action_id)
+
+            if pending is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Pending action not found.",
+                )
+
+            # Do not allow another conversation to cancel this action.
+            if pending.conversation_id != request.conversation_id:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Pending action not found.",
+                )
+
+            # Expired actions cannot be cancelled or confirmed.
+            if now - pending.created_at >= app.state.pending_action_ttl:
+                del app.state.pending_actions[request.pending_action_id]
+                raise HTTPException(
+                    status_code=409,
+                    detail="Pending action expired.",
+                )
+
+            # Remove the action from server memory.
+            # A later confirmation attempt will receive HTTP 404.
+            del app.state.pending_actions[request.pending_action_id]
+
+        return CancellationResponse(
+            status="cancelled",
+            conversation_id=request.conversation_id,
         )
 
     return app
 
 
+# Allows: uvicorn serendib_assistant.api:app --reload
+# The real chat handler will be injected during application integration.
 app = create_app()

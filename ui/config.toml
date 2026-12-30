@@ -1,0 +1,11 @@
+[theme]
+base = "dark"
+primaryColor = "#5ee0c0"
+backgroundColor = "#0a0f1a"
+secondaryBackgroundColor = "#152033"
+textColor = "#e8eef7"
+borderColor = "#223049"
+
+[client]
+# Hides the Deploy button and the theme settings menu.
+toolbarMode = "minimal"

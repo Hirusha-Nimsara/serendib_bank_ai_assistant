@@ -187,44 +187,75 @@ Run from the repository root:
 
 ## 12. Run the Streamlit interface
 
-The web page is in `ui/streamlit_app.py`. It sends the question to the FastAPI backend and shows the answer, the sources and the tool calls. It does not call the language model itself.
-
-1. Install the packages: `pip install -r requirements.txt`
-2. Copy `.env.example` to `.env`. `API_BASE_URL` is the address of the FastAPI server (default `http://127.0.0.1:8000`).
-3. Start the FastAPI backend on that address (see "Run the assistant" below). The page needs two endpoints: `GET /health` and `POST /api/chat`. Until the backend is running and ready, the page shows "Not connected".
-4. From the repository root, run: `streamlit run ui/streamlit_app.py`
-5. Open the address that Streamlit prints (normally http://localhost:8501).
-
-The tests for the page use a fake backend, so they run without FastAPI or Groq: `pytest tests/test_streamlit_app.py tests/test_api_client.py`
+The web page is in `ui/streamlit_app.py`. It sends questions to the FastAPI backend and displays the answer, sources and tool calls. It does not call the language model directly.
 
 ## 13. Set up (once)
 
-You need Python 3.12, Git and an internet connection. From a terminal:
+You need Python 3.12, Git and an internet connection.
+
+From the repository root:
 
 ```bash
 git clone https://github.com/serendib-assist-team/serendib_bank_ai_assistant.git
 cd serendib_bank_ai_assistant
-python3.12 -m venv .venv          # Windows: py -3.12 -m venv .venv
-source .venv/bin/activate         # Windows: .venv\Scripts\activate
+python3.12 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env              # Windows: copy .env.example .env
+cp .env.example .env
 ```
 
-Open `.env` and put your own Groq key after `GROQ_API_KEY=` (a free key from https://console.groq.com/keys). Leave the other lines as they are. Never commit `.env`.
+On Windows, activate the environment with `.venv\\Scripts\\activate` and copy the environment file with `copy .env.example .env`.
 
-The first run downloads the embedding model and the reranking model from Hugging Face, so it needs the internet.
+Add your Groq API key to `.env` as `GROQ_API_KEY`. Never commit `.env` or share its contents.
+
+The first run may download embedding and reranking models from Hugging Face, so an internet connection is required.
 
 ## 14. Run the assistant
 
-1. Set up: see section 13.
-2. Build the data (once, and again when documents change). The real documents are not in git: see section 11.
+1. Make sure the approved document corpus and retrieval index have been prepared.
+2. Start the FastAPI backend from the repository root:
+
    ```bash
-   python scripts/ingest_documents.py
-   python scripts/build_index.py
+   PYTHONPATH=src uvicorn serendib_assistant.main:app --host 127.0.0.1 --port 8000
    ```
-3. Start the backend (terminal 1, from the repository root):
-   `uvicorn serendib_assistant.api:app --app-dir src --port 8000`
-4. Start the page (terminal 2): `streamlit run ui/streamlit_app.py`
-5. Check it: `python scripts/smoke_test.py`
-6. See the hybrid search on its own (keyword results, meaning results, then the combined list):
-   `python scripts/try_search.py "What is the PIN replacement fee for a People's Bank credit card?"`
+
+3. Open a second terminal, activate the project environment and start Streamlit:
+
+   ```bash
+   streamlit run ui/streamlit_app.py
+   ```
+
+4. Open the address printed by Streamlit, normally `http://localhost:8501`.
+
+### Backend endpoints
+
+- `GET /health` — checks whether the API process is responding.
+- `POST /api/chat` — sends a question to the integrated LangGraph agent.
+- `POST /api/actions/confirm` — handles pending-action confirmation when a confirmation handler is configured.
+- `POST /api/actions/cancel` — cancels a pending action.
+
+The backend initializes retrieval and agent services lazily when the first chat request arrives. Therefore, a successful health check does not guarantee that the document index and Groq services are ready.
+
+**Important:** Chat requests require an approved and validated document corpus, a working retrieval index and valid Groq configuration. Complaint submission is not yet connected to persistent storage.
+
+### Tests
+
+The interface and API client tests can run without starting the backend or connecting to Groq:
+
+```bash
+pytest -q tests/test_streamlit_app.py tests/test_api_client.py
+```
+
+Run the complete test suite with:
+
+```bash
+pytest -q
+```
+
+### Hybrid search demonstration
+
+After preparing the document chunks, run:
+
+```bash
+python scripts/try_search.py "What is the PIN replacement fee for a People's Bank credit card?"
+```
